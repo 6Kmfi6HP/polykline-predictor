@@ -10,6 +10,7 @@ from app.collectors.futures_sentiment import BinanceFuturesSentimentCollector
 from app.collectors.polymarket_clob import PolymarketClobCollector
 from app.collectors.polymarket_gamma import PolymarketGammaCollector
 from app.features.build_feature_bar import build_and_store
+from app.features.clob_aggregation_preview import preview_clob_aggregates
 from app.inference.predictor import predict_latest
 from app.models.registry import clean_legacy_model_registry_versions, sync_model_registry_from_artifacts
 from app.services.realtime import refresh_and_predict
@@ -169,6 +170,14 @@ def main() -> None:
     x.add_argument('--limit', type=int, default=100)
     x.add_argument('--require-gate-pass', action='store_true')
 
+    x = sub.add_parser('clob-aggregate-preview')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+    x.add_argument('--horizon', type=int)
+    x.add_argument('--limit-bars', type=int, default=5)
+    x.add_argument('--snapshot-limit', type=int, default=1000)
+    x.add_argument('--include-null', action='store_true')
+
     a = p.parse_args()
     if a.cmd == 'init-db':
         print(init_db())
@@ -300,6 +309,15 @@ def main() -> None:
             limit=a.limit,
         )
         _print(resolve_feature_set_candidates(recommendations, require_gate_pass=a.require_gate_pass))
+    elif a.cmd == 'clob-aggregate-preview':
+        _print(preview_clob_aggregates(
+            a.asset,
+            a.interval,
+            horizon_minutes=a.horizon,
+            limit_bars=a.limit_bars,
+            snapshot_limit=a.snapshot_limit,
+            include_null=a.include_null,
+        ))
 
 
 if __name__ == '__main__':

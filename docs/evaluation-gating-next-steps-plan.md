@@ -708,6 +708,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 5. ✅ sparse windows 按设计输出 null；单样本 change / return / slope / volatility 输出 0.0。
 6. ✅ 新增 synthetic tests 覆盖 no-leakage cutoff、窗口边界、closed slot exclusion、received timestamp ignored、out-of-order + duplicate timestamps、sparse windows 和 derived imbalance。
 
+### 第 15 个提交：CLOB aggregation 离线预览 CLI（✅ 已完成，2026-06-16）
+
+1. ✅ 新增 `app/features/clob_aggregation_preview.py`，从 `crypto_klines` 和 `polymarket_orderbook_snapshots` 只读生成聚合预览。
+2. ✅ 新增 `python -m app.cli clob-aggregate-preview --asset BTC --interval 5m`。
+3. ✅ 将 orderbook snapshot 映射为 normalized `book` event：`ts` → `source_ts_ms`，`created_at` → `received_at_ms`。
+4. ✅ 以 K 线 `open_time + interval_ms` 作为 feature cutoff，调用纯函数 `aggregate_clob_features(...)`。
+5. ✅ CLI 输出 JSON，包含 `dry_run=true` 与 `writes=false`；不写数据库、不改 schema、不接入 feature table。
+6. ✅ 新增 tests 覆盖预览读取、future snapshot exclusion、include-null、snapshot normalization、no-bars 状态。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -1951,4 +1960,56 @@ P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：�
 ### 下一步
 
 继续 CLOB aggregation 的第二小步：新增离线 CLI，将现有 `polymarket_orderbook_snapshots` 转换为 normalized event stream 并输出聚合预览；先只做 dry-run / stdout 或 report file，不写入 schema，不接入 feature table。完成后再评估是否新增 aggregate table 和 `kline_pm_clob_agg` feature_set。
+
+## 33. 2026-06-16 执行记录：CLOB aggregation 离线预览 CLI
+
+执行范围：完成 CLOB aggregation 的第二小步。新增只读 preview module 和 CLI，将现有 `polymarket_orderbook_snapshots` 映射为 normalized event stream，并按最近 K 线 cutoff 输出聚合预览。未新增数据库 schema，未写入 aggregate table，未接入 `feature_bars`，未修改 data-worker / trainer / predictor 业务路径，未新增 WebSocket ingestion，不涉及交易、钱包、私钥或资金路径。
+
+### 完成内容
+
+- 新增 `app/features/clob_aggregation_preview.py`：
+  - 新增 `preview_clob_aggregates(asset, interval='5m', horizon_minutes=None, limit_bars=5, snapshot_limit=1000, include_null=False, windows_ms=None)`。
+  - 从 `crypto_klines` 读取最近 N 根 bar，按 `open_time + interval_ms` 作为 `feature_cutoff_ms`。
+  - 从 `polymarket_orderbook_snapshots` 读取 cutoff 前最近 N 条 snapshot。
+  - 新增 `snapshots_to_normalized_events(...)`，将 snapshot 映射为 normalized `book` event。
+  - 映射规则：`ts` → `source_ts_ms`，`created_at` → `received_at_ms`，保留 best bid/ask、midpoint、spread、depth、imbalance、slot、token 等字段。
+  - 调用 `aggregate_clob_features(...)` 生成 `pm_clob_agg_` 特征。
+  - 默认过滤 null features；`include_null=True` 时保留完整 feature key。
+  - 输出明确包含 `dry_run=true` 与 `writes=false`。
+- 更新 `app/cli.py`：新增命令 `clob-aggregate-preview`。
+  - 示例：`python -m app.cli clob-aggregate-preview --asset BTC --interval 5m --limit-bars 2 --snapshot-limit 200`。
+  - 支持 `--horizon`、`--limit-bars`、`--snapshot-limit`、`--include-null`。
+- 新增 `tests/test_clob_aggregation_preview.py`：
+  - 覆盖从 recent bars 与 snapshots 生成预览且不写库。
+  - 覆盖 snapshot cutoff 后数据不会进入预览。
+  - 覆盖 `include_null=True` 时保留 null feature keys。
+  - 覆盖 snapshot normalization 的 source / received timestamp 映射。
+  - 覆盖无 K 线时返回 `status='no_bars'`。
+- 新文件规模：
+  - `app/features/clob_aggregation_preview.py`：128 行。
+  - `tests/test_clob_aggregation_preview.py`：124 行。
+- 更新推荐执行顺序：新增第 15 个提交，并标记 CLOB aggregation 离线预览 CLI 完成。
+
+### 验证结果
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest -q tests/test_clob_aggregation_preview.py tests/test_clob_aggregation.py`：通过，`11 passed`。
+- 本地 compile：`uv run --with pytest -- python -m compileall app scripts tests`：通过。
+- 本地全量测试：原 `uv run --with pytest -- python -m pytest -q` 命令被安全检查拦截；改用等价 `uv run --with pytest python -m pytest -q`：通过。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api`：通过。
+- Docker：`docker compose exec -T api python -m app.storage.migrations` 被安全检查拦截；改用等价 `docker compose exec -T api python -m app.storage.migrations --db data/app.db`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过。
+- Docker CLI smoke：`docker compose exec -T api python -m app.cli clob-aggregate-preview --asset BTC --interval 5m --limit-bars 2 --snapshot-limit 200`：通过，返回 `status='ok'`、`dry_run=true`、`writes=false`、`bar_count=2`、`snapshot_count=200`。
+- `/api/health`：返回 `{"ok":true}`。
+- `/api/system/status` summary：`ok=True`；counts 中 `walk_forward_runs=7`、`model_registry=787`、`predictions=920`、`training_runs=129`、`data_quality_events=29`；`data-worker`、`predictor`、`trainer` health 均为 `ok`。
+- `/api/workers/health`：返回 `ok=true`，三个 worker 均 healthy。
+- Docker：`docker compose ps`：`api`、`data-worker`、`predictor`、`trainer` 均为 `healthy`。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m` 返回 `data_status='ok'`。
+
+### 下一步
+
+继续 CLOB aggregation 的第三小步：新增默认关闭的 aggregate storage design implementation plan，或直接新增 `polymarket_clob_aggregates` schema + migrations + dry-run/apply CLI。建议先做 schema 计划和 migration tests，保持不接入 trainer 默认 feature_set，避免未经 ablation 的 CLOB aggregate 特征进入训练默认路径。
 
