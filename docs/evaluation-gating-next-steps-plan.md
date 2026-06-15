@@ -655,6 +655,14 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 5. ✅ 验证 public market WebSocket 可收到 `book` 和 `price_change` 消息。
 6. ✅ 明确结论：暂不替换生产 REST collector，下一步先做 CLOB 聚合特征设计。
 
+### 第 9 个提交：CLOB 聚合特征设计（✅ 已完成，2026-06-16）
+
+1. ✅ 新增 `docs/clob-aggregation-design.md`。
+2. ✅ 设计 5s / 15s / 60s CLOB 聚合窗口。
+3. ✅ 设计 midpoint change、spread mean/max、depth imbalance、quote update count、best bid/ask volatility 等候选特征。
+4. ✅ 明确 WebSocket / REST source timestamp 与 no-leakage 规则。
+5. ✅ 明确后续实现顺序：先纯聚合模块和 synthetic tests，再离线 CLI，最后才考虑默认关闭的 WebSocket ingestion prototype。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -1641,3 +1649,38 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 ### 下一步
 
 继续 F2：新增 `docs/clob-aggregation-design.md`，设计 5s / 15s / 60s midpoint change、spread mean/max、depth imbalance、quote update count、best bid/ask volatility，并明确 source timestamp 与 no-leakage 规则。
+
+## 27. 2026-06-16 执行记录：CLOB 聚合特征设计
+
+执行范围：完成 P2-A / Task F2，只新增设计文档，不修改生产 worker、数据库 schema、训练路径、预测路径或外部采集逻辑；不引入交易执行能力。
+
+### 完成内容
+
+- 新增 `docs/clob-aggregation-design.md`。
+- 明确 normalized CLOB event 字段，包括 `source_ts_ms`、`received_at_ms`、`book_hash`、top-of-book、depth 与 derived midpoint / spread / imbalance。
+- 保持 UP / YES token 为 canonical orderbook side，避免混合 UP / DOWN book 造成 midpoint / spread / liquidity 语义不清。
+- 定义 no-leakage 规则：每个 K-line feature row 只能使用 `source_ts_ms <= bar_close_time` 的 CLOB events；`received_at_ms` 只能用于诊断，不能决定 feature visibility。
+- 定义 5s / 15s / 60s 三个 right-closed aggregation windows：`(feature_cutoff_ms - window_ms, feature_cutoff_ms]`。
+- 设计候选特征：midpoint change / return、spread mean / max / last、imbalance mean / last / slope、quote update count、best bid / ask volatility、depth sum、sample count、source lag、book hash changes。
+- 将 trade-direction features 标记为待验证后再做，避免在 trade side / size 语义未确认前引入错误特征。
+- 对比 raw normalized events + derived aggregates 与 aggregate-only 两种存储方案，推荐先保留可 replay 的 raw events 路线。
+- 明确后续实现顺序：纯 aggregation module + synthetic tests → offline CLI → feature-set registry → ablation → 默认关闭 WebSocket prototype。
+- 更新推荐执行顺序：新增第 9 个提交，并标记 CLOB 聚合特征设计完成。
+
+### 验证结果
+
+- 文档尺寸检查：`docs/clob-aggregation-design.md` 为 165 行，符合新文件尽量不超过 250 LOC 的约束。
+- 本地 compile：`uv run --with pytest -- python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest -- python -m pytest -q`：通过。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：本轮只改文档，未 rebuild 服务；当前 running image 不受影响。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过。
+- Docker：容器内 `python -m compileall app`、`scripts`、`tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过。
+- `/api/health`、`/api/system/status`、`/api/workers/status`：通过。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m` 返回 `data_status='ok'`。
+
+### 下一步
+
+进入 P2-B / G1 worker healthcheck，或先实现 CLOB 聚合的纯函数模块和 synthetic tests。建议优先 G1，因为它改善长期 Docker 运行可观测性，风险低于新增数据表和 WebSocket ingestion。
