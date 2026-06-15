@@ -26,9 +26,9 @@
 | trainer 训练过程 heartbeat | ✅ 已完成 | 可显示 phase / asset / interval / target |
 | trainer 重启锁恢复 | ✅ 已完成 | 启动时清理自身旧 `job_locks`，避免卡在 `lock_held` |
 | model_registry 旧记录清理 | ✅ 已完成 | 增加数字版旧 `model_version` 清理逻辑 |
-| data quality events 前端展示 | ⏳ 待做 | 目前 API/DB 有记录，Dashboard 还未列出最近错误列表 |
+| data quality events 前端展示 | ✅ 已完成 | 已新增 API / CLI / Dashboard 最近事件列表；事件作为可观测历史保留，不阻塞 worker |
 | 自动 walk-forward 评估 | ⏳ 待做 | 训练逻辑已有手动接口，尚未自动调度 |
-| 特征消融实验 | ⏳ 待做 | 尚未自动比较 `kline_ta` / `pm` / `futures` / `all` |
+| 特征消融实验 | 🔄 进行中 | 已完成手动 CLI/API 批量 walk-forward 与相对增益输出；自动调度和 gating 接入仍待做 |
 | 模型优选策略 | ⏳ 待做 | 当前仍默认使用最新模型，尚未按 baseline 自动筛选 active 模型 |
 
 ### P2：研究质量与长期运维
@@ -36,7 +36,7 @@
 | 任务 | 状态 | 当前说明 |
 |---|---|---|
 | Polymarket CLOB 秒级聚合 | ⏳ 待做 | 当前已有定时 CLOB snapshot，但未做秒级聚合特征 |
-| 训练资源控制 | ⏳ 待做 | 尚未限制 LightGBM `n_jobs` 和每轮训练预算 |
+| 训练资源控制 | ✅ 已完成 | 已限制 LightGBM `n_jobs=1`，并增加 `n_estimators`、early stopping、best iteration 与 feature importance 记录 |
 | 数据清理 / 模型保留策略 | ⏳ 待做 | 尚未做 predictions / snapshots / artifact retention |
 | CI 覆盖 Docker smoke | ⏳ 待做 | 本机 Docker 验证通过，CI 还未扩展 |
 | 文档扩展 | ⏳ 待做 | 可补 `docs/docker-deployment.md`、`docs/workers.md`、`docs/troubleshooting.md` |
@@ -205,3 +205,22 @@ P0 已推进到可运行状态：
 | 任务 | 状态 | 说明 |
 |---|---|---|
 | Dashboard 展示 data quality events 列表 | ✅ 已完成 | 已显示最近数据质量事件，便于发现 Binance / Polymarket / CLOB 采集异常 |
+
+### 2026-06-15 运行态复核与任务标记
+
+复核结论：
+
+- `docker compose ps`：四服务运行，`api` 为 healthy。
+- `docker compose logs --since 15m` 过滤 `traceback` / `exception` / `error` / `failed` / `ConnectionError` / `NameResolutionError`：无匹配输出。
+- `/api/counts` 对应表仍有数据：`crypto_klines=8620`、`feature_bars=8656`、`labels=8656`、`polymarket_orderbook_snapshots=20355`、`futures_sentiment=2819`、`predictions=644`、`training_runs=81`。
+- `worker_heartbeats`：`data-worker`、`predictor`、`trainer` 均为 `ok`，`error` 为空。
+- `data_quality_events` 仍保留采集异常历史记录；这些记录不再作为 Dashboard 展示任务未完成的依据，继续作为运行可观测性数据保留。
+- 最新预测已覆盖 BTC / ETH / SOL / XRP 的 `5m` 与 `15m`。
+
+进度更新：
+
+| 任务 | 状态 | 说明 |
+|---|---|---|
+| data quality events 前端展示 | ✅ 已完成 | API / CLI / Dashboard 均已完成，历史错误记录可见且不阻塞后台 worker |
+| 训练资源控制 | ✅ 已完成 | LightGBM 已使用 `n_jobs=1`、可配置 `n_estimators` 与 early stopping，并记录 best iteration / feature importance |
+| 特征消融实验 | 🔄 进行中 | 已完成手动 CLI/API 批量 walk-forward 与增益比较；周期性自动消融和 gating 接入仍待做 |
