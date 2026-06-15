@@ -617,11 +617,11 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ trainer 训练后可选 walk-forward 评估并按 gate 决定是否晋级。
 5. ✅ predictor 改为 active-first，并保留 latest / Polymarket fallback。
 
-### 第 4 个提交：防泄漏修复（进行中，已完成 Polymarket 观测特征 backward 对齐，2026-06-15）
+### 第 4 个提交：防泄漏修复（✅ 已完成，2026-06-15）
 
 1. ✅ 修复 Polymarket `_pm()` 对齐。
 2. ✅ 增加 source timestamp / synthetic alignment tests。
-3. 补充文档说明 feature 可见性规则。
+3. ✅ 补充文档说明 feature 可见性规则。
 
 ### 第 5 个提交：LightGBM 训练增强
 
@@ -1109,3 +1109,30 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 - 第 4 个提交还剩“补充文档说明 feature 可见性规则”。
 
 下一步建议：继续第 4 个提交的小步收尾：补充文档说明 `bar_close`、`observed_ts`、`slot_ts` 的可见性约束，并说明为什么 `pm_*` 观测特征必须 backward 对齐。
+
+## 17. 2026-06-15 执行记录：第 4 个提交 feature 可见性文档
+
+执行范围：完成“第 4 个提交：防泄漏修复”的收尾文档，明确 feature 可见性规则和 Polymarket 时间字段语义。
+
+完成内容：
+
+- 新增 `docs/feature-visibility-rules.md`：
+  - 定义 `bar_open_time`、`bar_close_time`、`observed_ts`、`slot_ts` 的语义。
+  - 规定观测型特征必须满足 `source_observed_time <= bar_close_time`。
+  - 明确 Polymarket slot probability 特征必须使用 `observed_ts` backward 对齐，而不是 `slot_ts` nearest 对齐。
+  - 明确 orderbook 特征必须使用 snapshot `ts <= bar_close_time` 的 backward 对齐。
+  - 说明 label 与 feature 的隔离规则，以及 walk-forward gap 与 horizon 的关系。
+  - 记录后续修改 feature 对齐逻辑时的 synthetic test 要求。
+- 更新本计划推荐执行顺序：第 4 个提交标记为 ✅ 已完成。
+
+验证结果：
+
+- 本轮是文档更新，未改运行代码。
+- 上一轮代码验证仍为：本地 `26 passed`，Docker 容器内 `26 passed`，四服务运行，`api` healthy。
+
+遗留风险：
+
+- 文档已明确建议 trainer 自动评估时 `gap_bars >= horizon`；当前默认 `.env.example` 里 `POLYKLINE_WALK_FORWARD_GAP_BARS=5`，对 1/3/5 horizon 足够，但如果用户在 `.env` 中调小，需要自行保证不发生 label overlap。
+- 第 5 个提交 “LightGBM 训练增强” 仍未开始。
+
+下一步建议：进入“第 5 个提交：LightGBM 训练增强”，优先实现 early stopping、LightGBM `n_jobs` 配置、artifact/registry 中记录 `best_iteration` 与 validation/test metrics。
