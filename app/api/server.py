@@ -10,7 +10,7 @@ from pydantic import BaseModel
 from app.config import get_settings
 from app.features.build_feature_bar import build_and_store
 from app.inference.predictor import predict_latest
-from app.models.registry import clean_legacy_model_registry_versions, model_performance, sync_model_registry_from_artifacts
+from app.models.registry import clean_legacy_model_registry_versions, model_feature_importance, model_performance, sync_model_registry_from_artifacts
 from app.services.realtime import realtime_loop, refresh_and_predict
 from app.services.status import data_quality_events, data_status, prediction_status, system_status, table_counts, training_status, worker_status
 from app.storage.db import fetch_all, fetch_one
@@ -142,6 +142,11 @@ def training(req: TrainingRequest):
 @app.get('/api/models/performance')
 def performance(asset: str | None = None, interval: str | None = None):
     return model_performance(asset, interval)
+
+
+@app.get('/api/models/feature-importance')
+def feature_importance(asset: str | None = None, interval: str | None = None, target: str | None = None, limit: int = 20):
+    return model_feature_importance(asset, interval, target, limit)
 
 
 @app.post('/api/models/sync')

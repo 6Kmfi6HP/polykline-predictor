@@ -623,12 +623,12 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 2. ✅ 增加 source timestamp / synthetic alignment tests。
 3. ✅ 补充文档说明 feature 可见性规则。
 
-### 第 5 个提交：LightGBM 训练增强（进行中，已完成 early stopping / 资源配置 / 训练审计 metrics，2026-06-15）
+### 第 5 个提交：LightGBM 训练增强（✅ 已完成，2026-06-15）
 
 1. ✅ early stopping。
 2. ✅ `n_jobs` 和训练预算配置。
 3. ✅ 保存 feature importance 和 validation curve。
-4. Dashboard / API 展示 top metrics。
+4. ✅ API 展示 top feature importance。
 
 ### 第 6 个提交：feature ablation
 
@@ -1188,3 +1188,47 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 - LightGBM early stopping 当前使用 validation split，但没有做 calibration；概率校准仍属于后续任务。
 
 下一步建议：继续第 5 个提交的小步收尾：在 API / dashboard 层展示 top feature importance，或者先新增一个 `/api/models/feature-importance` 查询接口，从 `metrics_json.top_feature_importance` 读取最近模型的重要特征。
+
+## 19. 2026-06-15 执行记录：第 5 个提交 feature importance API
+
+执行范围：完成“第 5 个提交：LightGBM 训练增强”的收尾小步，在 API 层展示 top feature importance。没有修改训练调度、预测主路径、交易、下单、钱包、资金相关功能。
+
+完成内容：
+
+- 更新 `app/models/registry.py`：
+  - 新增 `model_feature_importance(asset=None, interval=None, target=None, limit=20)`。
+  - 从 `model_registry.metrics_json` 读取 `top_feature_importance`，兼容 fallback 到完整 `feature_importance`。
+  - 返回模型 metadata、`best_iteration` 和 top features。
+  - 无 registry row 时仍会尝试 `sync_model_registry_from_artifacts()`。
+- 更新 `app/api/server.py`：
+  - 新增 `GET /api/models/feature-importance`。
+  - 支持 `asset`、`interval`、`target`、`limit` 参数。
+- 新增 `tests/test_feature_importance_api.py`：
+  - 覆盖读取最新 registry metrics 的 top feature importance。
+  - 覆盖缺少 `top_feature_importance` 时 fallback 到 `feature_importance`。
+- 更新本计划推荐执行顺序：第 5 个提交标记为 ✅ 已完成。
+
+验证结果：
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest -q tests/test_feature_importance_api.py tests/test_train_enhancements.py`：通过，`4 passed`。
+- 本地 compile/test：`uv run --with pytest -- python -m compileall app scripts tests && uv run --with pytest -- python -m pytest -q`：通过，`30 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api`：通过，`api` 已重建 / 重启。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，`30 passed`。
+- API smoke：`GET /api/models/feature-importance?asset=BTC&interval=5m&limit=2`：成功返回 2 条记录，样例包含 `best_iteration=1` 和 `top_feature_importance`，例如 `ema_fast_minus_slow`、`hour_of_day`。
+- `/api/health`：返回 `{"ok": true}`。
+- `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=499`、`predictions=627`、`training_runs=81`。
+- `/api/workers/status`：返回 `data-worker`、`predictor`、`trainer` 三个 worker heartbeat。
+- `docker compose ps`：四服务仍运行，`api` healthy。
+
+遗留风险：
+
+- 本轮只新增 API；dashboard 还没有可视化 top features。
+- 旧模型 artifact 如果没有 `feature_importance`，该 endpoint 会返回空列表，这是预期兼容行为。
+- 第 6 个提交 “feature ablation” 仍未开始。
+
+下一步建议：进入“第 6 个提交：feature ablation”，先实现一个手动 CLI/API 批量 feature_set walk-forward，对同一 asset / interval / target 比较 `kline_ta`、`kline_pm_prob`、`kline_pm_orderbook`、`kline_futures`、`all` 等特征集。

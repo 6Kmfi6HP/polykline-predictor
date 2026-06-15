@@ -129,6 +129,62 @@ def model_performance(asset: str | None = None, interval: str | None = None):
     return rows
 
 
+def model_feature_importance(
+    asset: str | None = None,
+    interval: str | None = None,
+    target: str | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), 200))
+    where = []
+    params: list[Any] = []
+    if asset:
+        where.append('asset=?')
+        params.append(asset.upper())
+    if interval:
+        where.append('interval=?')
+        params.append(interval)
+    if target:
+        where.append('target=?')
+        params.append(target)
+    suffix = (' WHERE ' + ' AND '.join(where)) if where else ''
+    rows = fetch_all(
+        f'''SELECT asset, interval, target, model_kind, feature_set, model_version,
+                  trained_until, created_at, metrics_json
+            FROM model_registry{suffix}
+            ORDER BY (trained_until IS NOT NULL) DESC, created_at DESC, id DESC
+            LIMIT ?''',
+        (*params, limit),
+    )
+    if not rows:
+        sync_model_registry_from_artifacts()
+        rows = fetch_all(
+            f'''SELECT asset, interval, target, model_kind, feature_set, model_version,
+                      trained_until, created_at, metrics_json
+                FROM model_registry{suffix}
+                ORDER BY (trained_until IS NOT NULL) DESC, created_at DESC, id DESC
+                LIMIT ?''',
+            (*params, limit),
+        )
+    out = []
+    for row in rows:
+        metrics = _json_loads(row.get('metrics_json'), {})
+        importance = metrics.get('top_feature_importance') or metrics.get('feature_importance') or []
+        out.append({
+            'asset': row.get('asset'),
+            'interval': row.get('interval'),
+            'target': row.get('target'),
+            'model_kind': row.get('model_kind'),
+            'feature_set': row.get('feature_set'),
+            'model_version': row.get('model_version'),
+            'trained_until': row.get('trained_until'),
+            'created_at': row.get('created_at'),
+            'best_iteration': metrics.get('best_iteration'),
+            'top_feature_importance': importance[:limit] if isinstance(importance, list) else [],
+        })
+    return out
+
+
 def sync_model_registry_from_artifacts() -> int:
     """Rebuild model_registry rows from persisted joblib artifacts.
 
