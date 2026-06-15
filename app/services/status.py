@@ -11,6 +11,7 @@ COUNT_TABLES = [
     'crypto_klines',
     'polymarket_slots',
     'polymarket_orderbook_snapshots',
+    'polymarket_clob_aggregates',
     'futures_sentiment',
     'feature_bars',
     'labels',

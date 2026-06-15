@@ -6,6 +6,7 @@ import app.storage.migrations as migrations
 from app.features import clob_aggregation_store as store
 from app.storage.db import fetch_all, insert_many
 from app.storage.migrations import init_db
+from app.services.status import table_counts
 
 BASE_MS = 1_700_000_000_000
 INTERVAL_MS = 300_000
@@ -120,3 +121,13 @@ def test_materialize_reports_no_bars(tmp_path, monkeypatch):
     assert result['status'] == 'no_bars'
     assert result['aggregate_row_count'] == 0
     assert result['rows'] == []
+
+
+def test_table_counts_include_materialized_aggregates(tmp_path, monkeypatch):
+    _use_tmp_db(tmp_path, monkeypatch)
+    _seed_bar()
+    insert_many('polymarket_orderbook_snapshots', [_snapshot(0)])
+
+    store.materialize_clob_aggregates('BTC', '5m', limit_bars=1, apply=True)
+
+    assert table_counts()['polymarket_clob_aggregates'] == 1
