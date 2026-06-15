@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import time
 from typing import Any, Callable
@@ -12,6 +13,8 @@ from app.models.selection import GateConfig, gate_model_candidate
 from app.services.status import record_quality_event, record_worker_heartbeat
 from app.storage.db import connect, fetch_one
 from app.storage.migrations import init_db
+from app.training.feature_set_candidates import select_gate_candidate_feature_set
+from app.training.feature_set_recommendations import recommend_feature_sets
 from app.training.train import train_direction_model, train_return_model
 from app.training.walk_forward import walk_forward_validate
 
@@ -84,8 +87,26 @@ def _train_asset_interval(asset: str, interval: str, force: bool = False, parent
                 result['skipped'].append(target)
                 continue
             try:
-                _heartbeat_training(asset, interval, 'training_target', parent_summary, rows=rows, target=target, target_index=target_index, target_total=total_targets)
-                out = trainers[kind](asset, interval, int(horizon), settings.train_feature_set)
+                if settings.walk_forward_enabled:
+                    feature_set_candidate = _resolve_training_feature_set(asset, interval, target, settings.train_feature_set)
+                else:
+                    feature_set_candidate = _default_training_feature_set_candidate(asset, interval, target, settings.train_feature_set, 'walk-forward gate disabled')
+                feature_set = str(feature_set_candidate['feature_set'])
+                result.setdefault('feature_set_candidates', []).append(feature_set_candidate)
+                _heartbeat_training(
+                    asset,
+                    interval,
+                    'training_target',
+                    parent_summary,
+                    rows=rows,
+                    target=target,
+                    target_index=target_index,
+                    target_total=total_targets,
+                    feature_set=feature_set,
+                    feature_set_candidate_status=feature_set_candidate.get('status'),
+                )
+                out = trainers[kind](asset, interval, int(horizon), feature_set)
+                out['feature_set'] = feature_set
                 result.setdefault('trained_targets', []).append(out)
                 result['models_trained'] += 1
                 evaluation = _maybe_evaluate_and_promote(
@@ -93,7 +114,7 @@ def _train_asset_interval(asset: str, interval: str, force: bool = False, parent
                     interval,
                     target,
                     out.get('model_version'),
-                    settings.train_feature_set,
+                    feature_set,
                     parent_summary=parent_summary,
                     rows=rows,
                     target_index=target_index,
@@ -103,16 +124,118 @@ def _train_asset_interval(asset: str, interval: str, force: bool = False, parent
                     result.setdefault('evaluations', []).append(evaluation)
                     if evaluation.get('status') == 'error':
                         result['errors'].append(str(evaluation.get('error') or f'{target}: walk_forward_error'))
-                _heartbeat_training(asset, interval, 'target_done', parent_summary, rows=rows, target=target, target_index=target_index, target_total=total_targets, models_trained=result['models_trained'])
+                _heartbeat_training(asset, interval, 'target_done', parent_summary, rows=rows, target=target, target_index=target_index, target_total=total_targets, models_trained=result['models_trained'], feature_set=feature_set)
             except Exception as exc:
                 msg = f'{target}: {type(exc).__name__}: {exc}'
                 result['errors'].append(msg)
                 record_quality_event('training_worker', msg, asset=asset, interval=interval)
 
     status = 'ok' if result['models_trained'] and not result['errors'] else ('partial' if result['models_trained'] else ('error' if result['errors'] else 'skipped'))
-    _insert_training_run(asset, interval, settings.train_feature_set, status, started, int(time.time()), rows, int(result['models_trained']), '; '.join(result['errors'] or result['skipped']))
+    _insert_training_run(asset, interval, _training_run_feature_set(result, settings.train_feature_set), status, started, int(time.time()), rows, int(result['models_trained']), '; '.join(result['errors'] or result['skipped']))
     _heartbeat_training(asset, interval, f'asset_interval_{status}', parent_summary, rows=rows, models_trained=result['models_trained'])
     return result
+
+
+def _resolve_training_feature_set(asset: str, interval: str, target: str, default_feature_set: str) -> dict[str, Any]:
+    fallback = _default_training_feature_set_candidate(asset, interval, target, default_feature_set, 'using configured default feature_set')
+    try:
+        recommendations = recommend_feature_sets(
+            asset=asset,
+            interval=interval,
+            target=target,
+            baseline_feature_set='kline_ta',
+            limit=100,
+        )
+    except Exception as exc:
+        msg = f'{target}: feature_set_recommendation: {type(exc).__name__}: {exc}'
+        record_quality_event('training_worker', msg, asset=asset, interval=interval)
+        return {**fallback, 'status': 'fallback_error', 'reason': msg}
+
+    if not recommendations:
+        return {**fallback, 'reason': 'no feature_set recommendation available'}
+    recommendation = recommendations[0]
+    settings = get_settings()
+    gate_decision = _gate_decision_for_recommendation(asset, interval, target, recommendation, settings)
+    selection = select_gate_candidate_feature_set(
+        recommendation,
+        gate_decision=gate_decision,
+        require_gate_pass=True,
+    )
+    selected = selection.get('selected_feature_set')
+    if selection.get('status') == 'selected' and selected:
+        return {
+            **fallback,
+            'feature_set': str(selected),
+            'selected_feature_set': str(selected),
+            'status': 'selected',
+            'reason': selection.get('reason'),
+            'selection': selection,
+        }
+    return {
+        **fallback,
+        'status': 'fallback_rejected',
+        'reason': selection.get('reason') or 'feature_set candidate rejected',
+        'selection': selection,
+    }
+
+
+def _training_run_feature_set(result: dict[str, Any], default_feature_set: str) -> str:
+    feature_sets = {
+        str(row.get('feature_set'))
+        for row in (result.get('trained_targets') or [])
+        if isinstance(row, dict) and row.get('feature_set')
+    }
+    if not feature_sets:
+        return default_feature_set
+    if len(feature_sets) == 1:
+        return next(iter(feature_sets))
+    return 'mixed'
+
+
+def _gate_decision_for_recommendation(
+    asset: str,
+    interval: str,
+    target: str,
+    recommendation: dict[str, Any],
+    settings: Any,
+) -> dict[str, Any] | None:
+    run_id = recommendation.get('source_run_id')
+    if run_id is None:
+        return None
+    row = fetch_one(
+        '''SELECT summary_metrics_json, baseline_metrics_json FROM walk_forward_runs
+           WHERE id=? AND asset=? AND interval=? AND target=? AND status=?''',
+        (int(run_id), asset.upper(), interval, target, 'ok'),
+    )
+    if not row:
+        return None
+    summary = _json_mapping(row.get('summary_metrics_json'))
+    baselines = _json_mapping(row.get('baseline_metrics_json'))
+    return gate_model_candidate(target, summary, baselines, GateConfig.from_settings(settings))
+
+
+def _json_mapping(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        value = json.loads(str(raw))
+    except Exception:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _default_training_feature_set_candidate(asset: str, interval: str, target: str, default_feature_set: str, reason: str) -> dict[str, Any]:
+    return {
+        'asset': asset.upper(),
+        'interval': interval,
+        'target': target,
+        'feature_set': default_feature_set,
+        'default_feature_set': default_feature_set,
+        'selected_feature_set': None,
+        'status': 'fallback',
+        'reason': reason,
+        'selection': None,
+    }
 
 
 def _heartbeat_training(asset: str, interval: str, phase: str, summary: dict[str, Any] | None = None, **extra: Any) -> None:

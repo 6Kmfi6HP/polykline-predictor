@@ -16,6 +16,10 @@ class _SettingsStub:
     def __init__(self, db_path: Path, model_dir: Path, *, walk_forward_enabled: bool = True, min_folds: int = 2):
         self.db_path = db_path
         self.model_dir = model_dir
+        self.min_train_rows = 500
+        self.train_feature_set = 'all'
+        self.train_kinds = ['direction']
+        self.train_horizons = [1]
         self.walk_forward_enabled = walk_forward_enabled
         self.walk_forward_train_size = 12
         self.walk_forward_test_size = 6
@@ -176,3 +180,148 @@ def test_training_worker_skips_gate_when_walk_forward_disabled(tmp_path, monkeyp
     assert result is None
     assert called['walk_forward'] is False
     assert active_model('BTC', '5m', 'future_direction_1') is None
+
+
+def _feature_set_recommendation(*, baseline_score=0.53, improvement=0.04):
+    return {
+        'status': 'ok',
+        'asset': 'BTC',
+        'interval': '5m',
+        'target': 'future_direction_1',
+        'recommended_feature_set': 'kline_pm_prob',
+        'metric': 'auc',
+        'metric_direction': 'higher_is_better',
+        'score': 0.57,
+        'baseline_feature_set': 'kline_ta',
+        'baseline_score': baseline_score,
+        'improvement_vs_baseline': improvement,
+        'source_run_id': 11,
+        'candidate_runs': [
+            {
+                'run_id': 11,
+                'feature_set': 'kline_pm_prob',
+                'source_type': 'ablation',
+                'metric': 'auc',
+                'score': 0.57,
+                'metric_available': True,
+            }
+        ],
+    }
+
+
+def test_training_worker_resolves_selected_feature_set_candidate(monkeypatch):
+    monkeypatch.setattr(tw, 'recommend_feature_sets', lambda **kwargs: [_feature_set_recommendation()])
+    monkeypatch.setattr(
+        tw,
+        '_gate_decision_for_recommendation',
+        lambda *args, **kwargs: {'passed': True, 'selection_status': 'promoted', 'selection_reason': 'promoted by test'},
+    )
+
+    result = tw._resolve_training_feature_set('BTC', '5m', 'future_direction_1', 'all')
+
+    assert result['status'] == 'selected'
+    assert result['feature_set'] == 'kline_pm_prob'
+    assert result['default_feature_set'] == 'all'
+    assert result['selection']['source_preference'] == 'preferred_ablation'
+    assert result['selection']['gate_passed'] is True
+
+
+def test_training_worker_falls_back_when_feature_set_candidate_rejected(monkeypatch):
+    monkeypatch.setattr(tw, 'recommend_feature_sets', lambda **kwargs: [_feature_set_recommendation(improvement=0.0)])
+    monkeypatch.setattr(
+        tw,
+        '_gate_decision_for_recommendation',
+        lambda *args, **kwargs: {'passed': True, 'selection_status': 'promoted', 'selection_reason': 'promoted by test'},
+    )
+
+    result = tw._resolve_training_feature_set('BTC', '5m', 'future_direction_1', 'all')
+
+    assert result['status'] == 'fallback_rejected'
+    assert result['feature_set'] == 'all'
+    assert 'improvement_vs_baseline' in result['reason']
+
+
+def test_training_worker_falls_back_when_feature_set_gate_rejects(monkeypatch):
+    monkeypatch.setattr(tw, 'recommend_feature_sets', lambda **kwargs: [_feature_set_recommendation()])
+    monkeypatch.setattr(
+        tw,
+        '_gate_decision_for_recommendation',
+        lambda *args, **kwargs: {'passed': False, 'selection_status': 'rejected', 'selection_reason': 'rejected by test'},
+    )
+
+    result = tw._resolve_training_feature_set('BTC', '5m', 'future_direction_1', 'all')
+
+    assert result['status'] == 'fallback_rejected'
+    assert result['feature_set'] == 'all'
+    assert 'gate decision must pass' in result['reason']
+
+
+def test_train_asset_interval_uses_resolved_feature_set_for_training_and_gate(tmp_path, monkeypatch):
+    _use_tmp_db(tmp_path, monkeypatch, 'trainer-feature-set-candidate.db')
+    train_calls = []
+    gate_calls = []
+
+    monkeypatch.setattr(tw, '_joined_row_count', lambda asset, interval: 600)
+    monkeypatch.setattr(tw, 'build_and_store', lambda asset, interval: {'rows': 600})
+    monkeypatch.setattr(tw, '_should_train_target', lambda asset, interval, target: True)
+    monkeypatch.setattr(
+        tw,
+        '_resolve_training_feature_set',
+        lambda asset, interval, target, default_feature_set: {
+            'asset': asset,
+            'interval': interval,
+            'target': target,
+            'feature_set': 'kline_pm_prob',
+            'default_feature_set': default_feature_set,
+            'selected_feature_set': 'kline_pm_prob',
+            'status': 'selected',
+            'reason': 'selected by test',
+            'selection': {},
+        },
+    )
+
+    def fake_train(asset, interval, horizon, feature_set):
+        train_calls.append((asset, interval, horizon, feature_set))
+        return {'target': f'future_direction_{horizon}', 'model_version': 'candidate-v5'}
+
+    def fake_gate(asset, interval, target, model_version, feature_set, **kwargs):
+        gate_calls.append((asset, interval, target, model_version, feature_set))
+        return {'target': target, 'status': 'promoted', 'promoted': True}
+
+    monkeypatch.setattr(tw, 'train_direction_model', fake_train)
+    monkeypatch.setattr(tw, '_maybe_evaluate_and_promote', fake_gate)
+
+    result = tw._train_asset_interval('BTC', '5m', force=True)
+
+    assert train_calls == [('BTC', '5m', 1, 'kline_pm_prob')]
+    assert gate_calls == [('BTC', '5m', 'future_direction_1', 'candidate-v5', 'kline_pm_prob')]
+    assert result['trained_targets'][0]['feature_set'] == 'kline_pm_prob'
+    row = fetch_one('SELECT feature_set FROM training_runs ORDER BY id DESC LIMIT 1')
+    assert row['feature_set'] == 'kline_pm_prob'
+
+
+def test_train_asset_interval_keeps_default_feature_set_when_gate_disabled(tmp_path, monkeypatch):
+    _use_tmp_db(tmp_path, monkeypatch, 'trainer-feature-set-disabled.db', walk_forward_enabled=False)
+    train_calls = []
+
+    monkeypatch.setattr(tw, '_joined_row_count', lambda asset, interval: 600)
+    monkeypatch.setattr(tw, 'build_and_store', lambda asset, interval: {'rows': 600})
+    monkeypatch.setattr(tw, '_should_train_target', lambda asset, interval, target: True)
+
+    def fail_resolve(*args, **kwargs):
+        raise AssertionError('feature-set recommendation should not run when gate is disabled')
+
+    def fake_train(asset, interval, horizon, feature_set):
+        train_calls.append((asset, interval, horizon, feature_set))
+        return {'target': f'future_direction_{horizon}', 'model_version': 'candidate-v6'}
+
+    monkeypatch.setattr(tw, '_resolve_training_feature_set', fail_resolve)
+    monkeypatch.setattr(tw, 'train_direction_model', fake_train)
+    monkeypatch.setattr(tw, '_maybe_evaluate_and_promote', lambda *args, **kwargs: None)
+
+    result = tw._train_asset_interval('BTC', '5m', force=True)
+
+    assert train_calls == [('BTC', '5m', 1, 'all')]
+    assert result['feature_set_candidates'][0]['reason'] == 'walk-forward gate disabled'
+    row = fetch_one('SELECT feature_set FROM training_runs ORDER BY id DESC LIMIT 1')
+    assert row['feature_set'] == 'all'

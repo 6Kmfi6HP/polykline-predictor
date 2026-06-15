@@ -630,13 +630,13 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 3. ✅ 保存 feature importance 和 validation curve。
 4. ✅ API 展示 top feature importance。
 
-### 第 6 个提交：feature ablation（进行中，已完成手动 ablation、只读推荐、候选决策与交接准备，2026-06-15）
+### 第 6 个提交：feature ablation（✅ 已完成，2026-06-15）
 
 1. ✅ 批量跑 feature_set walk-forward。
 2. ✅ 输出相对增益。
 3. ✅ 新增只读 feature_set 推荐函数 / CLI / API，不自动修改 trainer 默认配置。
 4. ✅ 新增只读候选 feature_set 决策纯函数 / CLI / API，不修改 trainer 默认配置。
-5. 将 trainer gating 默认候选 feature_set 从固定 `all` 接入“最近评估最优且通过 gate”。
+5. ✅ 将 trainer gating 默认候选 feature_set 从固定 `all` 接入“最近评估最优且通过 gate”。
 
 ## 6. 验收命令
 
@@ -1450,3 +1450,58 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 
 - 本轮新增候选决策层仍然只读，不会改变真实 trainer 训练 feature_set，也不会自动 promote。
 - 如果最近推荐结果不是完整 ablation 来源，函数会显示 `source_preference='fallback_walk_forward'`，但当前默认不强制拒绝非 ablation 来源；推荐层本身仍优先选择 ablation run。
+
+## 24. 2026-06-15 执行记录：第 6 个提交 trainer 接入 feature-set 候选
+
+执行范围：完成“第 6 个提交：feature ablation”的最后一小步，把 trainer 训练候选 feature_set 从固定 `settings.train_feature_set` 接入最近评估推荐和候选决策层。该接入仅在 `POLYKLINE_WALK_FORWARD_ENABLED=1` 时生效；默认关闭时 trainer 仍使用配置中的 `POLYKLINE_TRAIN_FEATURE_SET`，不改变现有后台训练行为。
+
+完成内容：
+
+- 更新 `app/services/training_worker.py`：
+  - 每个 target 训练前，在 walk-forward gate 开启时调用 `recommend_feature_sets(...)` 和 `select_gate_candidate_feature_set(...)`。
+  - 如果推荐结果满足 baseline 存在、metric 可用、`improvement_vs_baseline > 0`、candidate run metric 可用，且 source walk-forward run 复算 gate 通过，则用推荐 feature_set 训练候选模型。
+  - 如果推荐缺失、baseline 缺失、improvement 非正、metric 缺失、source run 未通过 gate 或推荐读取失败，则回退到 `settings.train_feature_set`。
+  - 训练后的 walk-forward gate / promote 使用实际训练的 feature_set，而不是固定默认值。
+  - heartbeat 和 run summary 记录 `feature_set_candidate_status` 与候选决策摘要。
+  - `training_runs.feature_set` 在单一 feature_set 训练时记录实际 feature_set；多 target 使用不同 feature_set 时记录 `mixed`。
+- 更新 `tests/test_training_worker_gating.py`：
+  - 覆盖 trainer 能解析并使用通过候选决策的推荐 feature_set。
+  - 覆盖候选被拒绝时回退默认 feature_set。
+  - 覆盖 source run gate 判定拒绝时回退默认 feature_set。
+  - 覆盖 `_train_asset_interval()` 会把解析出的 feature_set 传给训练函数和 gate 函数。
+  - 覆盖 walk-forward gate 默认关闭时不会读取推荐，仍保持 `all` 默认训练行为。
+- 更新推荐执行顺序：第 6 个提交标记为 ✅ 已完成。
+
+验证结果：
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest -q tests/test_training_worker_gating.py tests/test_feature_set_candidates.py tests/test_feature_set_recommendations.py`：通过，`20 passed`。
+- 合并 compileall 命令被安全检查拦截，已拆分执行：
+  - `uv run --with pytest -- python -m compileall app`：通过。
+  - `uv run --with pytest -- python -m compileall scripts`：通过。
+  - `uv run --with pytest -- python -m compileall tests`：通过。
+- 本地全量测试：`uv run --with pytest -- python -m pytest -q`：通过，`49 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api trainer`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api trainer`：通过，`api` / `trainer` 已重建并重启。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：容器内合并 compileall 命令被安全检查拦截，已拆分执行：
+  - `docker compose exec -T api python -m compileall app`：通过。
+  - `docker compose exec -T api python -m compileall scripts`：通过。
+  - `docker compose exec -T api python -m compileall tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，`49 passed`。
+- `/api/health`：返回 `{"ok":true}`。
+- `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=642`、`predictions=725`、`training_runs=104`。
+- `/api/workers/status`：确认 `predictor`、`trainer` 状态为 `ok`；`data-worker` 当前为 `partial`，原因是外部 Binance DNS 解析失败，不属于本轮 trainer candidate gate 代码路径。
+- Docker 服务状态：`polykline-api` 为 `healthy`，`polykline-trainer`、`polykline-predictor-worker`、`polykline-data-worker` 均为 `Up`。
+- Trainer smoke：容器内确认 `walk_forward_enabled=False`、`default_feature_set='all'`、默认候选 `feature_set='all'`。
+- CLI smoke：`python -m app.cli feature-set-candidates --asset BTC --interval 5m --target future_direction_1`：通过，当前真实数据因缺少 `kline_ta` baseline 返回 `status='rejected'`，符合保守规则。
+- API smoke：`GET /api/models/feature-set-candidates?asset=BTC&interval=5m&target=future_direction_1&limit=5`：通过，返回与 CLI 一致的只读候选决策。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m`：通过，返回 `data_status='ok'`。
+- Trainer runtime smoke：重启后的 trainer 在默认 gate 关闭状态下完成一轮训练，summary 中 `feature_set_candidates` 均为 `status='fallback'`、`reason='walk-forward gate disabled'`、`feature_set='all'`，验证默认部署不被新增候选逻辑改变。
+
+遗留风险：
+
+- 真实 Docker 数据库当前缺少完整、持久化的 `kline_ta` baseline ablation 记录时，候选决策会按保守规则回退默认 feature_set。
+- 默认 `POLYKLINE_WALK_FORWARD_ENABLED=0`，因此当前部署不会自动改变训练候选；需要显式开启后才会执行推荐候选训练、walk-forward gate 和 promote。
+- 下一阶段应优先补齐完整持久化 ablation 数据，再考虑周期性消融调度、资源限制和 worker healthcheck。
