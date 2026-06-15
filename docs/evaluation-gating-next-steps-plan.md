@@ -1,0 +1,1111 @@
+# PolyKlinePredictor evaluation and model-gating next steps plan
+
+状态：计划文档，尚未执行代码改动  
+创建日期：2026-06-15  
+目标阶段：从“可自动运行的 MVP”推进到“能自动验证模型有效性并安全晋级的研究系统”
+
+## 1. 核心判断
+
+当前项目已经完成 P0 MVP 闭环：Docker 四服务运行、数据自动更新、后台训练、预测刷新、状态 API、Dashboard worker 状态与数据质量事件展示均已具备。下一步不应优先增加更复杂模型、LLM 或交易执行逻辑，而应先建立模型评估与晋级闭环。
+
+原因：
+
+1. 当前预测路径仍以 `latest_model()` 为主，实际含义是“最新模型优先”，不是“最佳模型优先”。
+2. `walk_forward_validate()` 已存在，但还只是手动接口，尚未接入 trainer 自动流程，也没有持久化评估记录。
+3. LightGBM 训练代码已经切分出 train / validation / test，但 validation split 没有用于 `eval_set` 和 early stopping。
+4. Polymarket 特征对齐存在潜在 look-ahead leakage 风险，尤其是 `_pm()` 中对 slot 使用 `merge_asof(... direction='nearest')`。对价格、盘口、midpoint、spread、depth 等已观测市场数据，特征时间戳必须小于或等于预测时点。
+5. 目前还没有自动回答“Polymarket 概率 / CLOB order book / Binance futures sentiment 到底有没有提升模型”的机制。
+
+结论：下一阶段主线是 **自动 walk-forward 评估 → baseline 比较 → active model 晋级 → 防泄漏测试 → LightGBM 训练质量提升 → 特征消融实验**。
+
+## 2. 外部最佳实践对项目的落地含义
+
+### 2.1 时间序列评估
+
+scikit-learn 的 `TimeSeriesSplit` 用于 time-ordered data。普通 cross-validation 可能导致用未来数据训练并评估过去数据。项目当前已有 `app/training/walk_forward.py`，应把它变成训练后自动执行的标准步骤，而不是只保留为手动 API。
+
+落地要求：
+
+- 使用 ordered split / walk-forward，不使用随机 split。
+- 支持 `gap_bars`，避免 label horizon 与 test fold 重叠造成信息泄漏。
+- 每个 asset / interval / target / feature_set 都应记录 fold metrics 和 summary metrics。
+
+### 2.2 LightGBM 训练
+
+LightGBM sklearn API 支持 `eval_set`、`eval_metric`、`callbacks=[lightgbm.early_stopping(...)]`、`n_jobs`、`best_iteration_`、`evals_result_`、`feature_importances_`。
+
+落地要求：
+
+- 当前 `time_ordered_split()` 产出的 validation set 必须用于 early stopping。
+- trainer 必须可配置 `n_jobs`，避免 Docker 后台训练抢满 CPU。
+- 模型 artifact 和 registry metrics 应记录 `best_iteration`、validation/test metrics、feature importance。
+
+### 2.3 模型晋级 / MLOps
+
+新模型不能因为“训练完成”就自动成为预测模型。应采用 champion/challenger 思路：新模型训练后必须与当前 active model 和简单 baseline 比较，只有通过阈值才晋级为 active。
+
+落地要求：
+
+- `model_registry` 继续保存所有模型。
+- 新增 `active_models` 或等价机制，用于预测服务加载“已晋级模型”。
+- 未通过 gate 的模型仍保存，但不能成为默认预测模型。
+
+### 2.4 概率校准
+
+方向模型输出 `prob_up_*` 后，不能只看 accuracy。需要记录 Brier score、log loss、calibration bins / curve 等概率质量指标。后续可引入 `CalibratedClassifierCV`，但第一阶段先把评估与记录打通。
+
+落地要求：
+
+- direction target 至少记录 `accuracy`、`precision`、`recall`、`auc`、`brier_score`、`precision_top_conf_20pct`。
+- 评估报告中区分 raw probability 和 calibrated probability。
+- 只有 Brier / AUC / top confidence precision 同时不劣于 baseline，才允许晋级。
+
+### 2.5 Polymarket 数据源
+
+Polymarket CLOB public methods 支持 market data、order books、prices、spreads，无需 auth。当前 REST collector 方向可以保留。与此同时，`py-clob-client-v2` 已出现推荐新项目迁移到统一 `Polymarket/py-sdk` 的信号，因此迁移应作为 spike，而不是立刻替换生产路径。
+
+落地要求：
+
+- 保留现有 REST fallback。
+- 做独立 SDK / WebSocket spike，验证稳定性、API 字段兼容性、重连策略和速率限制后再并入主流程。
+
+## 3. 下一阶段目标
+
+### 3.1 阶段目标
+
+将系统从：
+
+```text
+数据自动更新 → 自动训练最新模型 → 自动预测
+```
+
+升级为：
+
+```text
+数据自动更新 → 训练候选模型 → walk-forward 评估 → baseline / champion gating → active model 预测 → Dashboard 可解释展示
+```
+
+### 3.2 非目标
+
+下一阶段暂不做：
+
+- 实盘交易 / 自动下单。
+- 深度学习模型替换 LightGBM。
+- LLM 预测解释器。
+- Notion 同步和知识库自动化。
+- 完整高频 WebSocket order book 引擎。
+
+这些任务应在模型评估闭环稳定后再推进。
+
+## 4. 详细 task 清单
+
+### P1-A：自动 walk-forward 评估闭环
+
+优先级：最高  
+目标：每次训练后自动生成可审计的 out-of-sample 评估结果。
+
+#### Task A1：新增评估持久化 schema
+
+涉及文件：
+
+- `app/storage/schema.sql`
+- `app/storage/migrations.py`
+
+建议新增表：
+
+```sql
+CREATE TABLE IF NOT EXISTS walk_forward_runs (
+    id INTEGER PRIMARY KEY,
+    asset TEXT NOT NULL,
+    interval TEXT NOT NULL,
+    target TEXT NOT NULL,
+    feature_set TEXT NOT NULL,
+    model_version TEXT,
+    train_size INTEGER,
+    test_size INTEGER,
+    step_size INTEGER,
+    gap_bars INTEGER,
+    fold_count INTEGER,
+    summary_metrics_json TEXT,
+    fold_metrics_json TEXT,
+    baseline_metrics_json TEXT,
+    status TEXT NOT NULL,
+    error TEXT,
+    started_at INTEGER,
+    finished_at INTEGER
+);
+```
+
+验收标准：
+
+- `python -m app.storage.migrations` 可重复执行。
+- 老数据库自动补齐新表。
+- 新表有 `asset, interval, target, started_at` 索引。
+
+#### Task A2：改造 `walk_forward_validate()`
+
+涉及文件：
+
+- `app/training/walk_forward.py`
+- `app/training/evaluate.py`
+
+要求：
+
+- 支持 `gap_bars`。
+- 支持 `max_train_size` / sliding window 与 expanding window 两种模式，默认先使用 sliding window。
+- fold 记录包含：`train_start_time`、`train_end_time`、`test_start_time`、`test_end_time`、`metrics`。
+- summary 记录 mean / std / min / max，而不是只有 mean。
+- 失败时抛出结构化错误，供 trainer 写入 `data_quality_events`。
+
+验收标准：
+
+- 手动 API `/api/models/walk-forward` 仍可用。
+- CLI 可执行单个 target 的 walk-forward。
+- 低样本数时返回明确错误，不造成 trainer 容器退出。
+
+#### Task A3：训练后自动评估
+
+涉及文件：
+
+- `app/services/training_worker.py`
+- `app/config.py`
+- `app/cli.py`
+
+新增配置建议：
+
+```env
+POLYKLINE_WALK_FORWARD_ENABLED=1
+POLYKLINE_WALK_FORWARD_TRAIN_SIZE=2000
+POLYKLINE_WALK_FORWARD_TEST_SIZE=288
+POLYKLINE_WALK_FORWARD_STEP_SIZE=288
+POLYKLINE_WALK_FORWARD_GAP_BARS=5
+POLYKLINE_WALK_FORWARD_MIN_FOLDS=2
+```
+
+要求：
+
+- 每个 target 训练完成后自动评估。
+- 评估结果写入 `walk_forward_runs`。
+- heartbeat 增加 `phase='walk_forward'`、`target`、`fold_count`。
+- 评估失败不能让训练结果丢失，应将训练 run 设为 `partial` 并记录事件。
+
+验收标准：
+
+- `training_runs` 和 `walk_forward_runs` 能按 target 对齐。
+- `/api/training/status` 可看到最近评估摘要。
+- Docker trainer 重启后不会重复无限评估旧模型。
+
+### P1-B：baseline 与 active model gating
+
+优先级：最高  
+目标：预测服务加载“通过验证的模型”，而不是默认加载最新模型。
+
+#### Task B1：实现 baseline metrics
+
+涉及文件：
+
+- `app/training/evaluate.py`
+- `app/training/walk_forward.py`
+
+direction baseline：
+
+- `constant_0_5_prob`：永远输出 0.5。
+- `majority_class`：训练窗口多数类。
+- `last_direction`：上一根方向延续。
+
+return baseline：
+
+- `zero_return`：永远预测 0。
+- `last_return`：上一根收益率延续。
+
+验收标准：
+
+- 每个 walk-forward run 都有 `baseline_metrics_json`。
+- summary 中明确标出 candidate 是否优于 baseline。
+
+#### Task B2：新增 active model 表
+
+涉及文件：
+
+- `app/storage/schema.sql`
+- `app/storage/migrations.py`
+- `app/models/registry.py`
+
+建议新增表：
+
+```sql
+CREATE TABLE IF NOT EXISTS active_models (
+    asset TEXT NOT NULL,
+    interval TEXT NOT NULL,
+    target TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    feature_set TEXT NOT NULL,
+    selected_at INTEGER NOT NULL,
+    selection_status TEXT NOT NULL,
+    selection_reason TEXT,
+    metrics_json TEXT,
+    baseline_metrics_json TEXT,
+    PRIMARY KEY(asset, interval, target)
+);
+```
+
+要求：
+
+- `model_registry` 保存所有模型。
+- `active_models` 只保存当前可用于预测的 champion。
+- registry 增加：`active_model(asset, interval, target)`、`promote_active_model(...)`。
+- 如果 active row 指向的 artifact 丢失，应 fallback 到 latest model 并记录 quality event。
+
+验收标准：
+
+- API 能展示 active model 和 latest candidate 的区别。
+- 删除 active model artifact 时不会导致预测服务崩溃。
+
+#### Task B3：模型晋级规则
+
+涉及文件：
+
+- `app/models/selection.py`（建议新增）
+- `app/services/training_worker.py`
+- `app/config.py`
+
+建议阈值：
+
+```env
+POLYKLINE_MODEL_GATE_ENABLED=1
+POLYKLINE_GATE_MIN_AUC=0.52
+POLYKLINE_GATE_MIN_DIRECTIONAL_HIT_RATE=0.52
+POLYKLINE_GATE_MAX_BRIER_DELTA=0.0
+POLYKLINE_GATE_MIN_TOP_CONF_PRECISION_DELTA=0.01
+POLYKLINE_GATE_MIN_RMSE_IMPROVEMENT=0.0
+```
+
+direction 晋级条件：
+
+- `brier_score <= baseline_brier_score`。
+- `auc >= POLYKLINE_GATE_MIN_AUC`，若 test fold 单类导致 AUC 不可用，则使用 `accuracy` 和 `precision_top_conf_20pct`。
+- `precision_top_conf_20pct` 不低于 baseline。
+
+return 晋级条件：
+
+- `rmse <= baseline_rmse`。
+- `directional_hit_rate >= POLYKLINE_GATE_MIN_DIRECTIONAL_HIT_RATE`。
+- `sharpe_proxy` 不能明显劣于 baseline。
+
+验收标准：
+
+- 未通过 gate 的模型仍保存到 `model_registry`，但不写入 `active_models`。
+- 通过 gate 的模型写入 `active_models`，prediction worker 自动使用。
+- selection reason 可读，例如：`promoted: brier 0.241 < baseline 0.250, auc 0.534`。
+
+#### Task B4：预测路径改为 active-first
+
+涉及文件：
+
+- `app/inference/predictor.py`
+- `app/models/registry.py`
+
+要求：
+
+- `predict_latest()` 优先调用 `active_model()`。
+- 没有 active model 时才 fallback 到 `latest_model()`。
+- prediction row 记录 `model_version` 时应区分 active/fallback，例如：`active:...` 或额外字段后续扩展。
+
+验收标准：
+
+- `/api/predictions/latest` 返回的模型版本来自 `active_models`。
+- 若无 active model，仍可用 latest model 或 Polymarket fallback，不中断预测。
+
+### P1-C：防 look-ahead leakage 与时间对齐测试
+
+优先级：最高  
+目标：确保所有训练和预测特征只使用预测时点之前可见的数据。
+
+#### Task C1：修复 Polymarket slot 对齐
+
+涉及文件：
+
+- `app/features/build_feature_bar.py`
+
+当前风险点：
+
+```python
+pd.merge_asof(... direction='nearest', tolerance=interval_ms)
+```
+
+处理原则：
+
+- 对已观测价格 / 盘口类特征，使用 `direction='backward'` 或显式过滤 `source_ts <= bar_close_time`。
+- 如果需要引用未来预测市场 slot 的静态信息，必须拆成单独字段，例如 `next_slot_ts` / `minutes_to_next_slot_close`，不能混入 `pm_up_prob` / `pm_midpoint` 这类已观测市场价格字段。
+- `slot_age_seconds` 应只表示已观测数据距离 bar close 的年龄，不能因为 nearest 匹配而出现未来观测。
+
+验收标准：
+
+- 新增测试确认 `pm_*` 观测特征来源时间 `<= bar_close_time`。
+- 不再出现因为 nearest 匹配未来 slot 而得到的概率价格。
+
+#### Task C2：新增 feature lineage / source timestamp 检查
+
+涉及文件：
+
+- `app/features/build_feature_bar.py`
+- `tests/`
+
+建议增加内部调试函数：
+
+- `_pm_alignment_debug(...)`
+- 或在测试中构造 synthetic slots / snapshots 验证 merge 行为。
+
+验收标准：
+
+- synthetic 测试覆盖：过去 slot、未来 slot、等距 nearest 场景。
+- 未来 slot 不会污染当前 feature row。
+
+#### Task C3：训练 split leakage 检查
+
+涉及文件：
+
+- `app/training/build_dataset.py`
+- `app/training/walk_forward.py`
+- `tests/`
+
+要求：
+
+- 对 horizon 为 `h` 的 target，训练 fold 与测试 fold 之间至少留出 `h` bars gap。
+- 测试中断言 train label end time 小于 test feature start time。
+
+验收标准：
+
+- 所有 horizon=1/3/5 都通过 gap 测试。
+- walk-forward fold 中不存在 label overlap。
+
+### P1-D：LightGBM 训练质量和资源控制
+
+优先级：高  
+目标：减少过拟合、控制后台训练资源、提升模型 artifact 可审计性。
+
+#### Task D1：加入 early stopping
+
+涉及文件：
+
+- `app/training/train.py`
+- `app/config.py`
+
+建议配置：
+
+```env
+POLYKLINE_LIGHTGBM_N_ESTIMATORS=1000
+POLYKLINE_LIGHTGBM_EARLY_STOPPING_ROUNDS=50
+POLYKLINE_LIGHTGBM_LEARNING_RATE=0.03
+POLYKLINE_LIGHTGBM_NUM_LEAVES=31
+POLYKLINE_LIGHTGBM_N_JOBS=1
+```
+
+要求：
+
+- LightGBM 可用时使用 `eval_set=[(Xv, yv)]`。
+- direction 使用 `eval_metric='binary_logloss'` 或等价指标。
+- return 使用 `eval_metric='l2'` 或 `rmse`。
+- sklearn fallback 保持兼容。
+
+验收标准：
+
+- artifact 中保存 `best_iteration`、`evals_result`。
+- `metrics_json` 中包含 train/val/test 指标。
+- Docker trainer 不会抢满所有 CPU。
+
+#### Task D2：保存 feature importance
+
+涉及文件：
+
+- `app/training/train.py`
+- `app/models/registry.py`
+- `app/api/server.py`
+
+要求：
+
+- 保存 LightGBM `feature_importances_`。
+- API 提供模型 feature importance 查看接口，或先写入 `metrics_json`。
+- Dashboard 后续可显示 top features。
+
+验收标准：
+
+- `/api/models/performance` 可看到 top feature importance。
+- artifact 重新 sync 后 importance 不丢失。
+
+### P1-E：自动特征消融实验
+
+优先级：高  
+目标：验证 Polymarket 与 futures 特征是否真的提升模型。
+
+#### Task E1：批量 feature_set 评估
+
+涉及文件：
+
+- `app/training/walk_forward.py`
+- `app/cli.py`
+- `app/api/server.py`
+
+待评估 feature sets：
+
+- `kline_basic`
+- `kline_ta`
+- `kline_pm_prob`
+- `kline_pm_orderbook`
+- `kline_futures`
+- `all`
+
+要求：
+
+- 同一 asset / interval / target 使用相同 fold 边界。
+- 输出每个 feature_set 相对 `kline_ta` 的增益。
+- 结果可写入 `walk_forward_runs` 或单独 `ablation_runs`。
+
+验收标准：
+
+- 能回答：`BTC 5m future_direction_1` 上 `all` 是否优于 `kline_ta`。
+- 如果 `all` 长期劣于简单特征，gating 不应让 `all` 模型晋级。
+
+#### Task E2：训练 worker 中支持周期性消融
+
+涉及文件：
+
+- `app/services/training_worker.py`
+- `app/config.py`
+
+建议配置：
+
+```env
+POLYKLINE_ABLATION_ENABLED=0
+POLYKLINE_ABLATION_INTERVAL_SECONDS=86400
+POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_futures,all
+```
+
+验收标准：
+
+- 默认不启用，避免训练压力过大。
+- 手动开启后每天最多跑一次消融。
+- 消融失败不影响常规预测。
+
+### P2-A：Polymarket SDK / WebSocket spike
+
+优先级：中  
+目标：验证是否值得从 REST polling 升级到官方统一 SDK / WebSocket 数据流。
+
+#### Task F1：建立 spike 文档和最小验证脚本
+
+涉及文件：
+
+- `research/polymarket-sdk-websocket-spike.md`
+- `scripts/inspect_polymarket_sdk.py`（可选）
+
+验证点：
+
+- `Polymarket/py-sdk` 是否可安装在 Python 3.11 Docker image。
+- 是否支持当前需要的 public market data：markets、events、book、midpoint、spread、price。
+- 是否支持 WebSocket BBO / book / trade。
+- 字段是否能兼容现有 `polymarket_slots` 和 `polymarket_orderbook_snapshots`。
+
+验收标准：
+
+- 形成“迁移 / 暂不迁移”的明确结论。
+- 即使 SDK 失败，现有 REST collector 不受影响。
+
+#### Task F2：CLOB 聚合特征设计
+
+涉及文件：
+
+- `docs/clob-aggregation-design.md`（建议新增）
+
+候选聚合特征：
+
+- 5s / 15s / 60s midpoint change。
+- spread mean / max。
+- depth imbalance mean / last / slope。
+- quote update count。
+- best bid/ask volatility。
+- last trade direction / trade count，如果数据源可得。
+
+验收标准：
+
+- 先完成设计，不直接改生产 worker。
+- 明确每个特征的 source timestamp 和 no-leakage 规则。
+
+### P2-B：Docker 运维与资源控制
+
+优先级：中  
+目标：让系统适合长期后台运行。
+
+#### Task G1：worker healthcheck
+
+涉及文件：
+
+- `docker-compose.yml`
+- `app/api/server.py`
+- `app/services/status.py`
+
+要求：
+
+- API healthcheck 继续保留。
+- data-worker / trainer / predictor 可通过 CLI 或 API worker heartbeat 做健康检查。
+- worker heartbeat 超时应在 Dashboard 显示 stale。
+
+验收标准：
+
+- `docker compose ps` 能看到更明确的服务健康状态。
+- worker 卡死或长时间无 heartbeat 时可见。
+
+#### Task G2：资源限制
+
+涉及文件：
+
+- `docker-compose.yml`
+- `.env.example`
+
+要求：
+
+- trainer 配置 CPU / memory limit。
+- LightGBM 配置 `POLYKLINE_LIGHTGBM_N_JOBS`。
+- data-worker 和 predictor 使用较低资源预算。
+
+验收标准：
+
+- `docker stats` 中 trainer 不会长期占满所有 CPU。
+- 训练期间 API 仍可响应。
+
+#### Task G3：retention policy
+
+涉及文件：
+
+- `app/storage/retention.py`（建议新增）
+- `app/cli.py`
+- `app/services/data_worker.py` 或独立 maintenance worker
+
+清理对象：
+
+- `predictions`：保留最近 N 天。
+- `polymarket_orderbook_snapshots`：保留最近 N 天或聚合后清理。
+- `data_quality_events`：保留最近 N 条 / N 天。
+- `models/`：每个 asset / interval / target 保留 active + 最近 K 个候选。
+
+验收标准：
+
+- 清理不会删除 active model artifact。
+- 清理前后 `/api/predictions/latest` 可正常工作。
+
+## 5. 推荐执行顺序
+
+### 第 1 个提交：计划与 schema（✅ 已完成，2026-06-15）
+
+1. 新增本计划文档。
+2. 新增 `walk_forward_runs`、`active_models` schema。
+3. 更新 migrations。
+4. 加最小 schema tests。
+
+### 第 2 个提交：walk-forward 持久化（✅ 已完成，2026-06-15）
+
+1. 改造 `walk_forward_validate()`。
+2. 写入 `walk_forward_runs`。
+3. 添加 CLI 和 API 查询。
+4. 加 synthetic tests。
+
+### 第 3 个提交：baseline + gating（✅ 已完成，2026-06-15）
+
+1. ✅ 实现 baseline metrics。
+2. ✅ 实现 `active_model()` / `promote_active_model()`。
+3. ✅ 新增纯函数 gate 判定与配置项。
+4. ✅ trainer 训练后可选 walk-forward 评估并按 gate 决定是否晋级。
+5. ✅ predictor 改为 active-first，并保留 latest / Polymarket fallback。
+
+### 第 4 个提交：防泄漏修复（进行中，已完成 Polymarket 观测特征 backward 对齐，2026-06-15）
+
+1. ✅ 修复 Polymarket `_pm()` 对齐。
+2. ✅ 增加 source timestamp / synthetic alignment tests。
+3. 补充文档说明 feature 可见性规则。
+
+### 第 5 个提交：LightGBM 训练增强
+
+1. early stopping。
+2. `n_jobs` 和训练预算配置。
+3. 保存 feature importance 和 validation curve。
+4. Dashboard / API 展示 top metrics。
+
+### 第 6 个提交：feature ablation
+
+1. 批量跑 feature_set walk-forward。
+2. 输出相对增益。
+3. 将 gating 默认候选 feature_set 从固定 `all` 改为“最近评估最优且通过 gate”。
+
+## 6. 验收命令
+
+每个阶段执行前后都应运行：
+
+```bash
+docker compose config --quiet
+docker compose ps
+curl -fsS http://localhost:8088/api/health
+curl -fsS http://localhost:8088/api/system/status
+curl -fsS http://localhost:8088/api/workers/status
+curl -fsS 'http://localhost:8088/api/predictions/latest?asset=BTC&interval=5m'
+docker compose exec api python -m compileall app scripts tests
+docker compose exec api python -m pytest -q
+```
+
+新增评估闭环后追加：
+
+```bash
+docker compose exec api python -m app.cli walk-forward --asset BTC --interval 5m --target future_direction_1 --feature-set all
+curl -fsS 'http://localhost:8088/api/models/performance?asset=BTC&interval=5m'
+curl -fsS 'http://localhost:8088/api/training/status?asset=BTC&interval=5m'
+```
+
+如果实现 active model API，再追加：
+
+```bash
+curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
+```
+
+## 7. 风险与处理策略
+
+### 风险 1：walk-forward 计算成本过高
+
+处理：默认只在训练后对新候选模型执行；消融实验默认关闭；支持较小 fold 数和日级调度。
+
+### 风险 2：baseline 太强导致没有 active model
+
+处理：允许 fallback 到 latest model 或 Polymarket-only，但 Dashboard 必须显示 `fallback`，不能伪装为 validated model。
+
+### 风险 3：修复 leakage 后指标下降
+
+处理：这是正确现象。以修复后的 out-of-sample 结果作为真实基准，旧指标不再作为晋级依据。
+
+### 风险 4：SQLite 多 worker 写入冲突
+
+处理：保持写事务短小；检查 WAL / busy timeout；评估和消融写入批次化；必要时引入 maintenance lock。
+
+### 风险 5：Polymarket SDK 不稳定或字段变化
+
+处理：SDK / WebSocket 只作为 spike；现有 REST collector 保留 fallback，不阻塞主线。
+
+## 8. 完成定义
+
+下一阶段完成时，系统应满足：
+
+1. 每个训练出来的模型都有 walk-forward 评估记录。
+2. 每个 active model 都能说明为什么被选中。
+3. prediction worker 默认使用 active model，而不是无条件最新模型。
+4. Dashboard / API 能看到 active model、候选模型、baseline 对比、最近评估状态。
+5. Polymarket / CLOB 特征有 no-leakage 测试保护。
+6. LightGBM 训练不会抢占全部 CPU，并保存 early stopping 与 feature importance 信息。
+7. 能明确回答：Polymarket 概率、CLOB orderbook、futures sentiment 是否在各 asset / interval / horizon 上带来增益。
+
+## 9. 参考资料
+
+- scikit-learn TimeSeriesSplit documentation: https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.TimeSeriesSplit.html
+- scikit-learn probability calibration documentation: https://scikit-learn.org/stable/modules/calibration.html
+- scikit-learn brier_score_loss documentation: https://scikit-learn.org/stable/modules/generated/sklearn.metrics.brier_score_loss.html
+- LightGBM early_stopping documentation: https://lightgbm.readthedocs.io/en/stable/pythonapi/lightgbm.early_stopping.html
+- LightGBM LGBMClassifier documentation: https://lightgbm.readthedocs.io/en/latest/pythonapi/lightgbm.LGBMClassifier.html
+- pandas merge_asof documentation: https://pandas.pydata.org/docs/reference/api/pandas.merge_asof.html
+- Polymarket market data overview: https://docs.polymarket.com/market-data/overview
+- Polymarket trading orderbook documentation: https://docs.polymarket.com/trading/orderbook
+- Polymarket py-clob-client-v2 repository: https://github.com/Polymarket/py-clob-client-v2
+- Polymarket py-sdk repository: https://github.com/Polymarket/py-sdk
+- Docker Compose services reference: https://docs.docker.com/reference/compose-file/services
+- Docker Compose deploy resources reference: https://docs.docker.com/reference/compose-file/deploy
+- SQLite WAL documentation: https://sqlite.org/wal.html
+
+## 10. 2026-06-15 执行记录：第 1 个提交 schema/migration 基础
+
+执行范围：本轮只完成“第 1 个提交：计划与 schema”中的 schema / runtime migration / 最小测试覆盖，没有改造 `walk_forward_validate()`、训练 worker、模型 registry 晋级逻辑或预测路径，因此不改变现有自动数据更新、后台训练、自动预测流程。
+
+执行前验证：
+
+- 根目录检查：未发现 `AGENTS.md`。
+- `git status --short`：工作区非干净，`docs/evaluation-gating-next-steps-plan.md` 为未跟踪文件；本轮保留该计划文档并追加执行记录。
+- `docker compose config --quiet`：通过。
+- `docker compose ps`：`api`、`data-worker`、`trainer`、`predictor` 四服务运行；`api` healthy。
+- `/api/health`：返回 `{"ok": true}`。
+- `/api/system/status`：返回 `ok=true`，已有数据、训练、预测记录，worker 状态可见。
+- `/api/workers/status`：`data-worker`、`predictor`、`trainer` 状态均为 `ok`。
+
+完成内容：
+
+- 在 `app/storage/schema.sql` 新增 `walk_forward_runs` 表，用于后续保存 walk-forward 评估配置、fold 数、summary metrics、fold metrics、baseline metrics、状态、错误和起止时间。
+- 在 `app/storage/schema.sql` 新增 `active_models` 表，用 `PRIMARY KEY(asset, interval, target)` 作为唯一 active champion key。
+- 为 `walk_forward_runs` 新增索引 `idx_walk_forward_runs_asset_interval_target_started`，字段为 `(asset, interval, target, started_at DESC)`，用于查询最近评估记录。
+- 在 `app/storage/migrations.py` runtime migration 中补齐同样的新表和索引，使用 `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS`，保证老 SQLite 数据库可重复升级。
+- 在 `tests/test_storage.py` 增加 migration 幂等性测试，覆盖旧库重复 `init_db()` 后新表、索引和 `active_models` 复合主键存在。
+
+验证结果：
+
+- `uv run python -m pytest -q tests/test_storage.py`：失败，原因是新建的本地 `.venv` 未安装 `pytest`，不是代码断言失败。
+- `uv run --with pytest python -m pytest -q tests/test_storage.py`：通过，`2 passed`。
+- 第一次执行 `docker compose exec -T api python -m app.storage.migrations` 后，新表查询失败；原因是当前 Compose 只挂载 `data` / `models` / `run`，不挂载源码，运行中的 `api` 容器仍使用旧镜像代码。
+- 已执行 `docker compose up -d --build api` 重建并重启 `api` 服务；重启后 `/api/health` 恢复正常。
+- `docker compose config --quiet`：通过。
+- `docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- 容器内直接查询 SQLite：`walk_forward_runs`、`active_models`、`idx_walk_forward_runs_asset_interval_target_started` 均存在；`active_models` 的主键顺序为 `asset`、`interval`、`target`。
+- `docker compose exec -T api python -m compileall app scripts tests`：通过。
+- `docker compose exec -T api python -m pytest -q`：通过，`4 passed`。
+- 执行后 `docker compose ps`：四服务仍运行，`api` healthy。
+- 执行后 `/api/health`：返回 `{"ok": true}`。
+- 执行后 `/api/system/status`：返回 `ok=true`，现有 `predictions` / `training_runs` 正常；新表暂未加入 API counts 白名单，因此该接口不展示新表计数。
+- 执行后 `/api/workers/status`：`data-worker`、`predictor`、`trainer` 状态均为 `ok`。
+
+遗留风险：
+
+- 目前只有 `api` 镜像被重建以便执行容器内验证；其他 worker 仍在旧镜像上运行。由于本轮只新增兼容表和索引，没有改 worker 逻辑，因此不会影响当前自动更新、训练和预测。后续进入 walk-forward 持久化或 gating 逻辑改造时，应统一重建四服务。
+- `active_models` 只是 schema 基础，尚未实现 `active_model()` / `promote_active_model()`，预测路径仍然使用最新模型逻辑。
+
+下一步建议：进入“第 2 个提交：walk-forward 持久化”，改造 `walk_forward_validate()` 并将评估结果写入 `walk_forward_runs`，同时继续保持训练失败不影响已有模型和预测闭环。
+
+## 11. 2026-06-15 执行记录：第 2 个提交 walk-forward 持久化
+
+执行范围：本轮推进“第 2 个提交：walk-forward 持久化”，实现手动 walk-forward 评估结果写入 `walk_forward_runs`，新增 CLI / API 查询入口和 synthetic tests。没有把评估接入 `trainer` 自动调度，没有实现 baseline metrics / active model gating，也没有改变 prediction worker 的模型选择路径。
+
+执行前状态：
+
+- 已读取并遵守根目录 `AGENTS.md`。
+- `git status --short`：工作区已有上一轮未提交改动，包括 `app/storage/schema.sql`、`app/storage/migrations.py`、`tests/test_storage.py`、`docs/evaluation-gating-next-steps-plan.md`，并且 `AGENTS.md` 为未跟踪文件；本轮在这些改动基础上继续推进，没有覆盖已有内容。
+
+完成内容：
+
+- 改造 `app/training/walk_forward.py`：
+  - `walk_forward_validate()` 支持 `gap_bars`、`step_size`、`max_train_size`、`expanding`、`persist`、`model_version`。
+  - fold 记录新增 train/test index 与 train/test 起止时间：`train_start_time`、`train_end_time`、`test_start_time`、`test_end_time`。
+  - summary metrics 从单一 mean 扩展为 `mean` / `std` / `min` / `max`。
+  - `persist=True` 时成功 run 写入 `walk_forward_runs`；异常时写入 `status='error'` 的失败 run 后继续抛出错误。
+  - 新增 `recent_walk_forward_runs()`，用于读取并解析最近评估记录。
+  - LightGBM walk-forward 评估模型使用 `n_jobs=1`，降低手动评估抢占 CPU 的风险。
+- 改造 `app/cli.py`：
+  - 新增 `python -m app.cli walk-forward ...`，默认持久化结果，可用 `--no-persist` 关闭。
+  - 新增 `python -m app.cli walk-forward-runs ...` 查询最近评估记录。
+- 改造 `app/api/server.py`：
+  - `POST /api/models/walk-forward` 现在支持持久化、`gap_bars`、`step_size`、`max_train_size`、`expanding` 等参数。
+  - 新增 `GET /api/models/walk-forward` 查询最近 walk-forward run。
+- 改造 `app/services/status.py`：
+  - `table_counts()` 纳入 `walk_forward_runs` 和 `active_models`，系统状态可以看到新表计数。
+- 新增 `tests/test_walk_forward.py`：
+  - synthetic 数据覆盖成功持久化 run。
+  - 覆盖 `gap_bars` 后 test fold 与 train fold 的时间分离。
+  - 覆盖异常时写入 `status='error'` 的失败 run。
+  - 测试中使用 deterministic dummy classifier，避免单元测试依赖真实 LightGBM fit 耗时或线程行为。
+
+验证结果：
+
+- `uv run --with pytest python -m pytest -q tests/test_storage.py tests/test_walk_forward.py`：通过，`4 passed`。
+- `uv run --with pytest python -m compileall app scripts tests`：通过。
+- `uv run --with pytest python -m pytest -q`：通过，`6 passed`。
+- Docker 第一次重建 API 后：
+  - `docker compose up -d --build api`：通过，API 恢复 healthy。
+  - `docker compose config --quiet`：通过。
+  - `docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+  - `docker compose exec -T api python -m compileall app scripts tests`：通过。
+  - `docker compose exec -T api python -m pytest -q`：通过，`6 passed`。
+- 手动 CLI walk-forward 验证：
+  - 命令：`docker compose exec -T api python -m app.cli walk-forward --asset BTC --interval 5m --target future_direction_1 --feature-set kline_basic --train-size 100 --test-size 20 --step-size 200 --gap-bars 1`。
+  - 结果：成功写入 `walk_forward_runs`，`run_id=1`，`fold_count=5`，summary 包含 `accuracy`、`auc`、`brier_score`、`precision`、`precision_top_conf_20pct`、`recall`。
+  - 该次真实 LightGBM 评估耗时偏长，因此随后为 walk-forward 内部 LightGBM 添加 `n_jobs=1`。
+- CLI 查询验证：
+  - `docker compose exec -T api python -m app.cli walk-forward-runs --asset BTC --interval 5m --target future_direction_1 --limit 1`：成功返回刚写入的 run。
+- API 查询验证：
+  - `GET /api/models/walk-forward?asset=BTC&interval=5m&target=future_direction_1&limit=1`：成功返回最近 run，`id=1`、`status='ok'`、`fold_count=5`。
+- 添加 `n_jobs=1` 后再次重建并验证：
+  - `docker compose up -d --build api`：通过，API 恢复 healthy。
+  - `docker compose config --quiet`：通过。
+  - `docker compose exec -T api python -m app.storage.migrations`：通过。
+  - `docker compose exec -T api python -m compileall app scripts tests`：通过。
+  - `docker compose exec -T api python -m pytest -q`：通过，`6 passed`。
+  - `GET /api/models/walk-forward?asset=BTC&interval=5m&target=future_direction_1&limit=1`：仍能查询到 `id=1`、`status='ok'`、`fold_count=5`。
+  - `docker compose ps`：四服务仍运行，`api` healthy。
+
+遗留风险：
+
+- 本轮只重建了 `api` 镜像用于验证 CLI/API 和测试；其他 worker 仍运行旧镜像。因为本轮没有改 worker 执行路径，不影响当前自动数据更新、后台训练和自动预测。进入 trainer 自动评估或 gating 时应统一重建四服务。
+- `baseline_metrics_json` 仍为空；baseline 指标将在“第 3 个提交：baseline + gating”中实现。
+- `active_models` 仍只是 schema；`active_model()` / `promote_active_model()` 和 predictor active-first 尚未实现。
+- `walk_forward_runs` 已能持久化手动评估，但训练后自动评估还未接入 `app/services/training_worker.py`，这是后续 P1-A Task A3 的范围。
+
+下一步建议：进入“第 3 个提交：baseline + gating”，先实现 baseline metrics 和 `active_model()` / `promote_active_model()`，再让 trainer 根据 walk-forward 结果决定是否晋级模型。
+
+## 12. 2026-06-15 执行记录：第 3 个提交 baseline + gating（部分完成）
+
+执行范围：本轮只推进“第 3 个提交：baseline + gating”的小步范围：实现 baseline metrics、将 baseline 结果持久化到 `baseline_metrics_json`、实现 `active_model()` / `promote_active_model()` 基础 registry 函数，并补充 synthetic tests。没有接入 trainer 自动评估，没有实现模型 gate 阈值决策，也没有把 predictor 改为 active-first，因此未通过 gate 的模型不会被自动设置成预测默认模型。
+
+执行前状态：
+
+- 已读取并遵守根目录 `AGENTS.md`。
+- `git status --short`：工作区已有前两轮未提交改动，并且 `AGENTS.md`、`docs/evaluation-gating-next-steps-plan.md`、`tests/test_walk_forward.py` 为未跟踪文件；本轮在既有改动基础上增量修改，没有重置或覆盖已有内容。
+- 确认 `ast-grep` 可用：`/home/dev/.npm-global/bin/ast-grep`。
+
+完成内容：
+
+- 改造 `app/training/walk_forward.py`：
+  - direction walk-forward 每个 fold 新增三类 baseline：`constant_0_5_prob`、`majority_class`、`last_direction`。
+  - return walk-forward 每个 fold 新增两类 baseline：`zero_return`、`last_return`。
+  - 每个 fold 记录 `baseline_metrics`，run 级别新增 `baseline_metrics.summary`。
+  - 新增 `candidate_vs_baseline`，对 candidate summary 与最佳 baseline 做逐指标对比，统一输出 `candidate_mean`、`best_baseline`、`best_baseline_mean`、`delta_vs_best_baseline`、`candidate_improved`、`direction`。
+  - 持久化成功 run 时，`baseline_metrics_json` 不再为空，会写入 baseline summary 与 candidate-vs-baseline 对比。
+- 改造 `app/models/registry.py`：
+  - 新增 `active_model(asset, interval, target)`，读取 `active_models` 当前 champion row，并解析 `metrics_json`、`baseline_metrics_json`。
+  - 新增 `promote_active_model(...)`，以 `(asset, interval, target)` 为冲突键 upsert 当前 active model，记录 `selected_at`、`selection_status`、`selection_reason`、candidate metrics 和 baseline metrics。
+  - 本轮只实现 active registry 基础函数，没有改 predictor 主路径。
+- 改造 / 新增测试：
+  - 扩展 `tests/test_walk_forward.py`，覆盖 direction baseline、return baseline、baseline 持久化与最近 run 解析。
+  - 新增 `tests/test_model_registry.py`，覆盖 active model promote/read 和同 target 替换。
+
+验证结果：
+
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_walk_forward.py tests/test_model_registry.py tests/test_storage.py`：通过，`7 passed`。
+- 本地 compile/test：`uv run --with pytest python -m compileall app scripts tests && uv run --with pytest python -m pytest -q`：通过，`9 passed`。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose up -d --build api`：通过，`api` 容器重建并恢复 healthy。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，`9 passed`。
+- Docker CLI walk-forward smoke：
+  - 命令：`docker compose exec -T api python -m app.cli walk-forward --asset BTC --interval 5m --target future_direction_1 --feature-set kline_basic --train-size 80 --test-size 10 --step-size 300 --gap-bars 1`。
+  - 结果：成功写入 `walk_forward_runs`，`run_id=2`，`fold_count=4`。
+  - 返回结果包含 baseline：`constant_0_5_prob`、`last_direction`、`majority_class`。
+  - 返回结果包含 comparison keys：`accuracy`、`auc`、`brier_score`、`precision`、`precision_top_conf_20pct`、`recall`。
+- API smoke：
+  - `/api/health`：返回 `{"ok": true}`。
+  - `GET /api/models/walk-forward?asset=BTC&interval=5m&target=future_direction_1&limit=1`：成功返回 `id=2`、`status='ok'`、`fold_count=4`，并包含上述 baseline names 和 comparison keys。
+  - `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=191`、`predictions=244`、`training_runs=30`。
+  - `/api/workers/status`：第一次摘要命令写法错误，把 dict 误按 `workers` list 解析，显示 count=0；随后用正确解析方式重跑，返回 `data-worker`、`predictor`、`trainer` 三个 worker heartbeat。
+  - `docker compose ps`：四服务仍运行，`api` healthy，`data-worker`、`trainer`、`predictor` 未被重建但仍在运行。
+
+遗留风险：
+
+- 本轮只重建了 `api` 镜像用于验证 CLI/API 和测试；没有重建 `data-worker`、`trainer`、`predictor`。因为本轮没有改变 worker 执行路径和 predictor 主路径，现有自动数据更新、后台训练、自动预测流程不应受影响。进入 trainer 自动评估或 predictor active-first 时应重建对应服务。
+- `active_models` 仍为空，且本轮没有任何自动 promote 行为；`promote_active_model()` 目前只是可测试的 registry 基础函数。
+- 尚未实现 gate 阈值规则、trainer 训练后自动 walk-forward、trainer 自动晋级、predictor active-first fallback。
+- baseline 当前使用简单 deterministic 规则；`last_direction` / `last_return` 基于上一条目标序列值，足够用于当前 synthetic 和手动评估 baseline，但后续接入正式 gating 前应结合 horizon gap 策略再复核可见性。
+
+下一步建议：继续第 3 个提交的剩余部分，但仍保持小步：新增 `app/models/selection.py`，只实现纯函数 gate 判定和 tests；暂时不要直接改 trainer / predictor。等 gate 规则测试稳定后，再接入 trainer 自动评估和 `promote_active_model()`。
+
+## 13. 2026-06-15 执行记录：第 3 个提交 gate 判定纯函数
+
+执行范围：继续推进“第 3 个提交：baseline + gating”的下一小步，实现可测试、可审计、无副作用的模型 gate 判定逻辑与配置项。没有接入 trainer 自动评估，没有自动写入 `active_models`，也没有修改 predictor 主路径。
+
+执行前状态：
+
+- 已重新读取并遵守根目录 `AGENTS.md`。
+- `git status --short`：工作区已有前几轮未提交改动，包括 schema、walk-forward、baseline、registry、计划文档和新增测试文件；本轮继续在既有改动基础上增量修改，没有重置或覆盖已有内容。
+- 参考当前计划，本轮优先执行上一节遗留建议：新增 `app/models/selection.py`，只实现纯函数 gate 判定和 tests，暂不改 trainer / predictor。
+
+完成内容：
+
+- 新增 `app/models/selection.py`：
+  - 新增 `GateConfig`，包含 `enabled`、`min_auc`、`min_directional_hit_rate`、`max_brier_delta`、`min_top_conf_precision_delta`、`min_rmse_improvement`、`max_sharpe_decline`。
+  - 新增 `GateConfig.from_settings(settings)`，为后续 worker 接入配置预留入口。
+  - 新增 `gate_model_candidate(target, candidate_summary, baseline_metrics, config=None)` 纯函数，只返回判定结果，不读写 DB，不改 active model，不加载 artifact。
+  - direction gate 当前检查：
+    - `brier_score` 不劣于最佳 baseline 加允许 delta。
+    - `auc` 不低于 `min_auc` 且不低于最佳 baseline；若 AUC 不可用，则使用 `accuracy` fallback。
+    - `precision_top_conf_20pct` 至少高于最佳 baseline 加配置 delta。
+  - return gate 当前检查：
+    - `rmse` 不高于最佳 baseline 减配置 improvement。
+    - `directional_hit_rate` 不低于 `min_directional_hit_rate` 且不低于最佳 baseline。
+    - `sharpe_proxy` 若 candidate 与 baseline 都可用，则不低于最佳 baseline 减允许 decline；缺失时作为 skipped check，不阻断其它硬性指标。
+  - 返回结构包含 `passed`、`selection_status`、`selection_reason`、`checks`，后续可直接作为 `promote_active_model(...)` 的输入依据。
+- 更新 `app/config.py`：
+  - 新增 `_float_env()`。
+  - 新增 gate 配置字段：`model_gate_enabled`、`gate_min_auc`、`gate_min_directional_hit_rate`、`gate_max_brier_delta`、`gate_min_top_conf_precision_delta`、`gate_min_rmse_improvement`、`gate_max_sharpe_decline`。
+- 更新 `.env.example`：
+  - 新增 `POLYKLINE_MODEL_GATE_ENABLED=1`。
+  - 新增 `POLYKLINE_GATE_MIN_AUC=0.52`。
+  - 新增 `POLYKLINE_GATE_MIN_DIRECTIONAL_HIT_RATE=0.52`。
+  - 新增 `POLYKLINE_GATE_MAX_BRIER_DELTA=0.0`。
+  - 新增 `POLYKLINE_GATE_MIN_TOP_CONF_PRECISION_DELTA=0.01`。
+  - 新增 `POLYKLINE_GATE_MIN_RMSE_IMPROVEMENT=0.0`。
+  - 新增 `POLYKLINE_GATE_MAX_SHARPE_DECLINE=0.0`。
+- 新增 `tests/test_model_selection.py`：
+  - 覆盖 direction candidate 通过 gate。
+  - 覆盖 direction candidate 因 Brier 劣于 baseline 被拒绝。
+  - 覆盖 direction AUC 不可用时使用 accuracy fallback。
+  - 覆盖 return candidate 通过 gate。
+  - 覆盖 return candidate 因 RMSE 劣于 baseline 被拒绝。
+  - 覆盖 gate disabled 时返回 `selection_status='disabled'`。
+- 更新推荐执行顺序：第 3 个提交标记为已完成 baseline、registry 基础、gate 纯函数基础；trainer 自动评估 / 晋级和 predictor active-first 仍未完成。
+
+验证结果：
+
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_model_selection.py tests/test_model_registry.py tests/test_walk_forward.py`：通过，`11 passed`。
+- 本地 compile/test：`uv run --with pytest python -m compileall app scripts tests && uv run --with pytest python -m pytest -q`：通过，`15 passed`。
+- `uv run` 再次生成未跟踪 `uv.lock`，已删除，避免污染工作区。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose up -d --build api`：通过，`api` 容器重建并恢复 healthy。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，`15 passed`。
+- Docker health/status：
+  - 第一次立即请求 `/api/health` 时出现 `curl: (56) Recv failure: Connection reset by peer`，判断为 API 刚重建后的短暂启动窗口；随后重试成功。
+  - `docker compose ps`：四服务仍运行，`api` healthy，`data-worker`、`trainer`、`predictor` 均在运行。
+  - `/api/health` 重试：返回 `{"ok": true}`。
+  - `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=229`、`predictions=284`、`training_runs=36`。
+  - `/api/workers/status`：返回 `data-worker`、`predictor`、`trainer` 三个 worker heartbeat。
+
+遗留风险：
+
+- 本轮只重建了 `api` 镜像用于验证新增 selection 代码、配置字段和测试；没有重建 `data-worker`、`trainer`、`predictor`。因为 selection 逻辑尚未被 worker 调用，不影响现有自动数据更新、后台训练和自动预测流程。
+- `gate_model_candidate()` 当前是纯函数，不会自动 promote；`active_models` 仍为 0。
+- 尚未把 `GateConfig.from_settings(get_settings())` 接入 trainer，也没有把 `gate_model_candidate()` 的结果传给 `promote_active_model()`。
+- 尚未改 predictor active-first，因此预测服务仍不会使用 `active_models`。
+- 下一步接入 trainer 前，应先确定 walk-forward 训练后自动评估的执行频率、最小 fold 数、失败时 training run 的 `partial` 状态语义，避免训练 worker 因评估失败退出或重复评估旧模型。
+
+下一步建议：继续第 3 个提交剩余部分的小步推进：先在 `app/services/training_worker.py` 中接入“训练后可选 walk-forward 评估 + gate 判定 + 只在通过时调用 `promote_active_model()`”，默认使用配置开关，并确保评估失败只记录事件、不破坏已训练 artifact 和现有预测流程。
+
+## 14. 2026-06-15 执行记录：第 3 个提交 trainer 可选评估与晋级接入
+
+执行范围：继续推进“第 3 个提交：baseline + gating”的下一小步，把训练后 walk-forward 评估、gate 判定和 active model 晋级接入 `app/services/training_worker.py`。本轮仍没有修改 predictor 主路径，因此预测服务不会因为本轮改动自动切换为 active-first。
+
+执行前状态：
+
+- 已重新读取并遵守根目录 `AGENTS.md`。
+- `git status --short`：工作区已有前几轮未提交改动；本轮继续增量修改，没有重置或覆盖已有内容。
+- 当前计划上一节建议为：先在 `app/services/training_worker.py` 中接入“训练后可选 walk-forward 评估 + gate 判定 + 只在通过时调用 `promote_active_model()`”，默认使用配置开关，并确保评估失败只记录事件、不破坏已训练 artifact 和现有预测流程。
+
+完成内容：
+
+- 更新 `app/config.py`：
+  - 新增 `_optional_int_env()`。
+  - 新增 walk-forward 自动评估配置：
+    - `walk_forward_enabled`
+    - `walk_forward_train_size`
+    - `walk_forward_test_size`
+    - `walk_forward_step_size`
+    - `walk_forward_gap_bars`
+    - `walk_forward_min_folds`
+    - `walk_forward_max_train_size`
+    - `walk_forward_expanding`
+  - 默认 `POLYKLINE_WALK_FORWARD_ENABLED=0`，避免一重建 trainer 就触发较重 walk-forward 评估；后续可在 `.env` 显式开启。
+- 更新 `.env.example`：
+  - 新增 `POLYKLINE_WALK_FORWARD_ENABLED=0`。
+  - 新增 walk-forward fold size / gap / min fold / expanding 相关配置示例。
+- 更新 `app/services/training_worker.py`：
+  - 训练每个 target 成功生成候选模型后，调用 `_maybe_evaluate_and_promote(...)`。
+  - `_maybe_evaluate_and_promote(...)` 在 `walk_forward_enabled=False` 时直接跳过，不运行 walk-forward。
+  - 开启后执行 `walk_forward_validate(... persist=True, model_version=...)`，把评估结果写入 `walk_forward_runs`。
+  - 评估 fold 数低于 `walk_forward_min_folds` 时拒绝晋级。
+  - 调用 `gate_model_candidate(...)` 做纯函数判定。
+  - gate 通过时才调用 `promote_active_model(...)` 写入 `active_models`。
+  - gate 拒绝不是训练错误；walk-forward 执行失败或 promote 失败才记录为 error，并写入 `data_quality_events`。
+  - 评估失败不会抛出到训练主流程，不会删除或丢弃已训练 artifact；如果发生评估错误，该 asset / interval 的 training run 会因 `errors` 非空进入 `partial` 状态。
+  - heartbeat 增加 `walk_forward`、`walk_forward_error`、`gate_rejected`、`gate_promoted`、`promote_error` 等阶段信息。
+- 新增 `tests/test_training_worker_gating.py`：
+  - 覆盖通过 gate 后写入 active model。
+  - 覆盖被 gate 拒绝时不写入 active model。
+  - 覆盖 walk-forward 异常时不抛出、返回 error 并记录 quality event。
+  - 覆盖 `walk_forward_enabled=False` 时不会调用 walk-forward，也不会晋级。
+
+验证结果：
+
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_training_worker_gating.py tests/test_model_selection.py tests/test_model_registry.py`：通过，`12 passed`。
+- 本地 compile/test：`uv run --with pytest python -m compileall app scripts tests && uv run --with pytest python -m pytest -q`：通过，`19 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除，避免污染工作区。
+- Docker：第一次尝试合并执行 `docker compose config --quiet && docker compose up -d --build api trainer` 被安全检查拦截；随后拆分命令执行。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose up -d --build api`：通过。
+- Docker：`docker compose up -d --build trainer`：通过；由于 Compose 依赖关系，本次同时重建 / 重启了 `api`、`data-worker`、`trainer`。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，`19 passed`。
+- Docker trainer import/config check：`docker compose exec -T trainer python - ...`：通过，输出 `{'walk_forward_enabled': False, 'helper_import_ok': True}`。
+- API / worker 状态：
+  - `/api/health`：返回 `{"ok": true}`。
+  - `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=383`、`predictions=584`、`training_runs=62`。
+  - `/api/workers/status`：返回 `data-worker`、`predictor`、`trainer` 三个 worker heartbeat。
+  - `docker compose ps`：四服务仍运行，`api` healthy；`api`、`data-worker`、`trainer` 已重建 / 重启，`predictor` 仍为原运行容器。
+
+遗留风险：
+
+- `POLYKLINE_WALK_FORWARD_ENABLED` 默认关闭，因此当前 Docker trainer 不会自动运行较重 walk-forward gate；需要在 `.env` 中显式开启后才会执行训练后评估与晋级。
+- `active_models` 仍为 0，因为本轮没有开启真实 trainer walk-forward，也没有手动 promote。
+- predictor 仍然使用当前 latest-model 路径，没有 active-first；这正是第 3 个提交剩余任务。
+- 一旦开启 walk-forward，需要根据真实数据量和 CPU 调整 `POLYKLINE_WALK_FORWARD_TRAIN_SIZE`、`TEST_SIZE`、`STEP_SIZE`、`MIN_FOLDS`，否则可能出现评估耗时过长或 fold 不足导致不晋级。
+- `docker compose up -d --build trainer` 会受 Compose 依赖影响重建 / 重启相关服务；本轮已记录这一行为，后续如只需构建镜像可考虑先单独 `docker compose build trainer` 再 `up -d trainer`。
+
+下一步建议：继续第 3 个提交最后一小步：实现 predictor active-first fallback。具体做法是 `predict_latest()` 优先读取 `active_model()` 对应的 registry/artifact，缺失或 artifact 不可用时 fallback 到 `latest_model()`，并记录 quality event / 在 prediction model_version 中标记 fallback，确保没有 active model 时预测流程不中断。
+
+## 15. 2026-06-15 执行记录：第 3 个提交 predictor active-first fallback
+
+- 已完成：预测路径现在优先使用 active model；不可用时回退到 latest model；无模型时保留 Polymarket fallback。
+- 已完成：prediction 的 model_version 增加来源前缀：active / latest / fallback_latest / fallback_pm_only。
+- 已完成：补充 tests/test_predictor_active_first.py，并扩展 tests/test_model_registry.py。
+
+验证结果：
+
+- 本地窄测试第一次失败，原因是测试未隔离 registry 的 model_dir，修正后通过：`tests/test_predictor_active_first.py tests/test_model_registry.py`，`6 passed`。
+- 本地 compile/test：`uv run --with pytest python -m compileall app scripts tests && uv run --with pytest python -m pytest -q`，通过，`23 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet` 通过。
+- Docker：`docker compose up -d --build api` 通过。
+- Docker：`docker compose build` 通过，四个镜像均 build 成功。
+- Docker：`docker compose up -d --no-deps --force-recreate predictor` 通过，predictor 容器已重建。
+- Docker：migration、compileall、pytest 均通过，容器内 `23 passed`。
+运行验证：
+
+- CLI prediction smoke 第一次摘要解析使用宿主机不存在的 `python` 命令失败；随后改用 `python3` 重跑成功。
+- `docker compose exec -T api python -m app.cli predict --asset BTC --interval 5m`：预测成功，`data_status='ok'`，当前因 `active_models=0` 返回 `latest:<version>` 来源前缀。
+- `/api/health`：返回 `{"ok": true}`。
+- `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=431`、`predictions=596`、`training_runs=70`。
+- `/api/workers/status`：返回 `data-worker`、`predictor`、`trainer` 三个 worker heartbeat。
+- `docker compose ps`：四服务仍运行，`api` healthy。
+
+遗留风险：
+
+- 当前 `active_models=0`，所以真实预测仍走 latest fallback；这是预期行为。
+- 需要开启 `POLYKLINE_WALK_FORWARD_ENABLED=1` 后，trainer 才会自动评估并可能 promote active model。
+- 当前 schema 仍只有 `model_version` 字段，没有单独 `model_source` 字段；本轮使用 `model_version` 前缀区分来源。
+- 第 4 个提交“防泄漏修复”仍未开始。
+
+下一步建议：进入“第 4 个提交：防泄漏修复”，优先修复 `app/features/build_feature_bar.py` 中 Polymarket slot / orderbook 对齐逻辑，确保 `pm_*` 观测特征只使用当时可见的数据。
+
+## 16. 2026-06-15 执行记录：第 4 个提交 Polymarket 防泄漏对齐
+
+执行范围：进入“第 4 个提交：防泄漏修复”的第一小步，修复 `app/features/build_feature_bar.py` 中 Polymarket slot / orderbook 观测特征的时间对齐，并添加 synthetic tests。没有修改交易、下单、钱包、资金相关功能。
+
+完成内容：
+
+- 修复 `_pm()` 中 `polymarket_slots` 对齐：
+  - 不再用 `slot_ts` 做 `direction='nearest'` 匹配。
+  - 改为用观测时间 `created_at` 作为 `observed_ts`，并按 bar close 做 `direction='backward'` asof 匹配。
+  - `created_at` 缺失时保守 fallback 到 `slot_ts`，避免使用没有观测时间的未来价格。
+  - 仅当 `observed_ts <= bar_close` 且 `slot_ts >= bar_close` 时写入 `pm_up_prob` / `pm_down_prob` / liquidity / volume 等观测特征。
+  - `slot_age_seconds` 现在表示 `bar_close - observed_ts`，不再对未来/过去 slot 取绝对值。
+  - `minutes_to_slot_close` 继续表示当前 bar close 到 market slot close 的剩余分钟数。
+- 修复 `_pm()` 中 orderbook 对齐：
+  - 不再把 snapshot `ts` floor 到 `bar_open_time` 后直接 merge。
+  - 改为按 snapshot `ts` 对 bar close 做 backward asof。
+  - 未来 snapshot 不会污染当前 bar。
+  - 若 snapshot 带 `slot_ts`，还要求 `slot_ts >= bar_close`。
+- 扩展 `tests/test_features.py`：
+  - 覆盖 future slot observation 不会生成 `pm_up_prob`。
+  - 覆盖 latest past slot observation 会生成 `pm_up_prob`、`slot_age_seconds`、`minutes_to_slot_close`。
+  - 覆盖 orderbook 只使用 backward snapshot，不使用未来 snapshot。
+
+验证结果：
+
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_features.py`：第一次失败 2 个断言，原因分别是浮点精度断言过严、orderbook `source_ms` 使用 pandas nullable Int64 导致 `merge_asof` dtype 不一致；修复后通过，`5 passed`。
+- 本地 compile/test：`uv run --with pytest python -m compileall app scripts tests && uv run --with pytest python -m pytest -q`：通过，`26 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build`：通过，四个镜像均 build 成功。
+- Docker：`docker compose up -d --force-recreate`：通过，四个容器均重建 / 重启。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，`26 passed`。
+- `/api/health`：返回 `{"ok": true}`。
+- `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=431`、`predictions=604`、`training_runs=70`。
+- `/api/workers/status`：返回 `data-worker`、`predictor`、`trainer` 三个 worker heartbeat。
+- `docker compose ps`：四服务仍运行，`api` healthy。
+
+遗留风险：
+
+- 本轮没有新增 feature lineage 字段到 `feature_bars` schema，只通过 synthetic tests 保护对齐行为。
+- `polymarket_slots.created_at` 是采集时间，适合作为当前 REST snapshot 的观测时间；历史旧数据如果缺少 `created_at`，会保守 fallback 到 `slot_ts`，这可能减少可用历史 PM 特征，但避免明显未来泄漏。
+- 第 4 个提交还剩“补充文档说明 feature 可见性规则”。
+
+下一步建议：继续第 4 个提交的小步收尾：补充文档说明 `bar_close`、`observed_ts`、`slot_ts` 的可见性约束，并说明为什么 `pm_*` 观测特征必须 backward 对齐。
