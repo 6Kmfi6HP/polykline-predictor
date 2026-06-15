@@ -39,10 +39,11 @@ def _train(asset: str, interval: str, target: str, kind: str, feature_set: str):
         model = LGBMRegressor(n_estimators=250, learning_rate=0.03, num_leaves=31, subsample=0.8, colsample_bytree=0.8, reg_lambda=0.5, random_state=42, verbosity=-1) if LGBMRegressor else HistGradientBoostingRegressor(max_iter=250, learning_rate=0.03, max_leaf_nodes=31, random_state=42)
         model.fit(Xtr, ytr.astype(float)); pred = model.predict(Xte); metrics = evaluate_regressor(yte, pred)
     settings = get_settings(); version = f'{asset.upper()}_{interval}_{target}_{feature_set}_{int(time.time())}'
+    trained_until = int(meta['bar_open_time'].iloc[int(len(X)*0.85)-1])
     artifact_dir = settings.model_dir / kind / target; artifact_dir.mkdir(parents=True, exist_ok=True); artifact = artifact_dir / f'{version}.joblib'
-    joblib.dump({'model': model, 'feature_columns': cols, 'target': target, 'feature_set': feature_set, 'kind': kind}, artifact)
-    upsert_many('model_registry', [{'asset': asset.upper(), 'interval': interval, 'target': target, 'model_kind': kind, 'feature_set': feature_set, 'model_version': version, 'artifact_path': str(artifact), 'feature_columns_json': json.dumps(cols), 'metrics_json': json.dumps(metrics), 'trained_until': int(meta['bar_open_time'].iloc[int(len(X)*0.85)-1]), 'created_at': int(time.time())}], ['asset','interval','target','model_version'])
-    return {'target': target, 'model_version': version, 'artifact_path': str(artifact), 'metrics': metrics}
+    joblib.dump({'model': model, 'feature_columns': cols, 'target': target, 'feature_set': feature_set, 'kind': kind, 'metrics': metrics, 'trained_until': trained_until}, artifact)
+    upsert_many('model_registry', [{'asset': asset.upper(), 'interval': interval, 'target': target, 'model_kind': kind, 'feature_set': feature_set, 'model_version': version, 'artifact_path': str(artifact), 'feature_columns_json': json.dumps(cols), 'metrics_json': json.dumps(metrics), 'trained_until': trained_until, 'created_at': int(time.time())}], ['asset','interval','target','model_version'])
+    return {'target': target, 'model_version': version, 'artifact_path': str(artifact), 'metrics': metrics, 'trained_until': trained_until}
 
 
 def _prob_up(model, X):

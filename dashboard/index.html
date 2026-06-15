@@ -289,6 +289,22 @@
       </article>
     </section>
 
+    <section class="section-grid">
+      <article class="card">
+        <h2>系统运行状态</h2>
+        <div class="comparison">
+          <div class="row"><b>数据 Worker</b><div class="bar"><span id="dataWorkerBar"></span></div><b id="dataWorkerText">-</b></div>
+          <div class="row"><b>训练 Worker</b><div class="bar"><span id="trainerWorkerBar"></span></div><b id="trainerWorkerText">-</b></div>
+          <div class="row"><b>预测 Worker</b><div class="bar"><span id="predictorWorkerBar"></span></div><b id="predictorWorkerText">-</b></div>
+        </div>
+      </article>
+      <article class="card">
+        <h2>数据 / 模型健康度</h2>
+        <div id="systemStatus" class="status">正在读取系统状态。</div>
+        <p id="systemStatusHint" class="muted" style="margin-top:10px">这里用于判断是否真的在后台自动采集、训练和预测。</p>
+      </article>
+    </section>
+
     <section class="card chart-card">
       <h2>预测历史</h2>
       <p class="muted" style="margin-bottom:12px">曲线越接近 1，模型越偏向看涨；越接近 0，越偏向看跌；0.5 附近表示方向不明显。</p>

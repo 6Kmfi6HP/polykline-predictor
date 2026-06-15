@@ -1,11 +1,51 @@
+x-polykline-common: &polykline-common
+  build: .
+  env_file:
+    - path: .env.example
+    - path: .env
+      required: false
+  volumes:
+    - ./data:/app/data
+    - ./models:/app/models
+    - ./run:/app/run
+  restart: unless-stopped
+
 services:
-  polykline-predictor:
-    build: .
-    container_name: polykline-predictor
-    env_file: .env
+  api:
+    <<: *polykline-common
+    container_name: polykline-api
+    command: uvicorn app.api.server:app --host 0.0.0.0 --port 8088
     ports:
       - "8088:8088"
-    volumes:
-      - ./data:/app/data
-      - ./models:/app/models
-    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8088/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  data-worker:
+    <<: *polykline-common
+    container_name: polykline-data-worker
+    command: python -m app.services.data_worker
+    depends_on:
+      api:
+        condition: service_started
+
+  trainer:
+    <<: *polykline-common
+    container_name: polykline-trainer
+    command: python -m app.services.training_worker
+    depends_on:
+      data-worker:
+        condition: service_started
+
+  predictor:
+    <<: *polykline-common
+    container_name: polykline-predictor-worker
+    command: python -m app.services.prediction_worker
+    depends_on:
+      data-worker:
+        condition: service_started
+      trainer:
+        condition: service_started

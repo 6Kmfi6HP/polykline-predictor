@@ -1,42 +1,164 @@
 from __future__ import annotations
 
-import argparse, json
+import argparse
+import json
+from typing import Any
+
 from app.collectors.binance_klines import BinanceKlinesCollector
 from app.collectors.futures_sentiment import BinanceFuturesSentimentCollector
 from app.collectors.polymarket_clob import PolymarketClobCollector
 from app.collectors.polymarket_gamma import PolymarketGammaCollector
 from app.features.build_feature_bar import build_and_store
 from app.inference.predictor import predict_latest
+from app.models.registry import clean_legacy_model_registry_versions, sync_model_registry_from_artifacts
 from app.services.realtime import refresh_and_predict
+from app.services.status import data_status, system_status, table_counts, training_status, worker_status
 from app.storage.migrations import init_db
 from app.training.train import train_direction_model, train_return_model
 
 
-def main():
-    p = argparse.ArgumentParser(prog='polykline'); sub = p.add_subparsers(dest='cmd', required=True)
-    sub.add_parser('init-db')
-    x=sub.add_parser('collect-klines'); x.add_argument('--asset', required=True); x.add_argument('--interval', default='5m'); x.add_argument('--limit', type=int, default=1000)
-    x=sub.add_parser('collect-polymarket'); x.add_argument('--asset', required=True); x.add_argument('--limit', type=int, default=100); x.add_argument('--horizons', default='5,15')
-    x=sub.add_parser('collect-clob'); x.add_argument('--asset', required=True); x.add_argument('--max-slots', type=int, default=5); x.add_argument('--horizon', type=int)
-    x=sub.add_parser('collect-futures'); x.add_argument('--asset', required=True); x.add_argument('--interval', default='5m')
-    x=sub.add_parser('build-features'); x.add_argument('--asset', required=True); x.add_argument('--interval', default='5m')
-    x=sub.add_parser('train'); x.add_argument('--asset', required=True); x.add_argument('--interval', default='5m'); x.add_argument('--kind', choices=['direction','return','all'], default='all'); x.add_argument('--feature-set', default='all')
-    x=sub.add_parser('predict'); x.add_argument('--asset', required=True); x.add_argument('--interval', default='5m')
-    x=sub.add_parser('refresh'); x.add_argument('--asset', required=True); x.add_argument('--interval', default='5m'); x.add_argument('--polymarket', action='store_true')
-    a = p.parse_args()
-    if a.cmd == 'init-db': print(init_db())
-    elif a.cmd == 'collect-klines': print(BinanceKlinesCollector().collect_recent(a.asset, a.interval, a.limit))
-    elif a.cmd == 'collect-polymarket': print(PolymarketGammaCollector().collect(a.asset, a.limit, horizons=[int(x) for x in a.horizons.split(',') if x.strip()]))
-    elif a.cmd == 'collect-clob': print(PolymarketClobCollector().collect_for_asset(a.asset, a.max_slots, horizon_minutes=a.horizon))
-    elif a.cmd == 'collect-futures': print(BinanceFuturesSentimentCollector().collect(a.asset, a.interval))
-    elif a.cmd == 'build-features': print(json.dumps(build_and_store(a.asset, a.interval), indent=2))
-    elif a.cmd == 'train':
-        res=[]
-        for h in (1,3,5):
-            if a.kind in ('direction','all'): res.append(train_direction_model(a.asset, a.interval, h, a.feature_set))
-            if a.kind in ('return','all'): res.append(train_return_model(a.asset, a.interval, h, a.feature_set))
-        print(json.dumps(res, indent=2))
-    elif a.cmd == 'predict': print(json.dumps(predict_latest(a.asset, a.interval), indent=2))
-    elif a.cmd == 'refresh': print(json.dumps(refresh_and_predict(a.asset, a.interval, collect_polymarket=a.polymarket), indent=2))
+def _print(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, ensure_ascii=False, default=str))
 
-if __name__ == '__main__': main()
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog='polykline')
+    sub = p.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('init-db')
+    sub.add_parser('counts')
+    sub.add_parser('status')
+    sub.add_parser('workers')
+    sub.add_parser('sync-models')
+    sub.add_parser('clean-model-registry')
+
+    x = sub.add_parser('collect-klines')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+    x.add_argument('--limit', type=int, default=1000)
+
+    x = sub.add_parser('backfill')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+    x.add_argument('--limit', type=int, default=1000)
+
+    x = sub.add_parser('collect-polymarket')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--limit', type=int, default=100)
+    x.add_argument('--horizons', default='5,15')
+
+    x = sub.add_parser('collect-clob')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--max-slots', type=int, default=5)
+    x.add_argument('--horizon', type=int)
+
+    x = sub.add_parser('collect-futures')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+
+    x = sub.add_parser('build-features')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+
+    x = sub.add_parser('train')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+    x.add_argument('--kind', choices=['direction', 'return', 'all'], default='all')
+    x.add_argument('--feature-set', default='all')
+    x.add_argument('--horizons', default='1,3,5')
+
+    x = sub.add_parser('predict')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+
+    x = sub.add_parser('refresh')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+    x.add_argument('--polymarket', action='store_true')
+
+    x = sub.add_parser('train-all')
+    x.add_argument('--force', action='store_true')
+
+    x = sub.add_parser('refresh-all')
+    x.add_argument('--backfill', action='store_true')
+    x.add_argument('--no-polymarket', action='store_true')
+
+    x = sub.add_parser('worker')
+    x.add_argument('name', choices=['data', 'trainer', 'predictor'])
+    x.add_argument('--once', action='store_true')
+    x.add_argument('--force', action='store_true')
+    x.add_argument('--backfill', action='store_true')
+    x.add_argument('--no-polymarket', action='store_true')
+
+    x = sub.add_parser('data-status')
+    x.add_argument('--asset')
+    x.add_argument('--interval')
+
+    x = sub.add_parser('training-status')
+    x.add_argument('--asset')
+    x.add_argument('--interval')
+
+    a = p.parse_args()
+    if a.cmd == 'init-db':
+        print(init_db())
+    elif a.cmd == 'counts':
+        _print(table_counts())
+    elif a.cmd == 'status':
+        _print(system_status())
+    elif a.cmd == 'workers':
+        _print(worker_status())
+    elif a.cmd == 'sync-models':
+        _print({'synced': sync_model_registry_from_artifacts(), 'legacy_deleted': clean_legacy_model_registry_versions()})
+    elif a.cmd == 'clean-model-registry':
+        _print({'legacy_deleted': clean_legacy_model_registry_versions()})
+    elif a.cmd in ('collect-klines', 'backfill'):
+        print(BinanceKlinesCollector().collect_recent(a.asset, a.interval, a.limit))
+    elif a.cmd == 'collect-polymarket':
+        horizons = [int(x) for x in a.horizons.split(',') if x.strip()]
+        print(PolymarketGammaCollector().collect(a.asset, a.limit, horizons=horizons))
+    elif a.cmd == 'collect-clob':
+        print(PolymarketClobCollector().collect_for_asset(a.asset, a.max_slots, horizon_minutes=a.horizon))
+    elif a.cmd == 'collect-futures':
+        print(BinanceFuturesSentimentCollector().collect(a.asset, a.interval))
+    elif a.cmd == 'build-features':
+        _print(build_and_store(a.asset, a.interval))
+    elif a.cmd == 'train':
+        res = []
+        horizons = [int(x) for x in a.horizons.split(',') if x.strip()]
+        for h in horizons:
+            if a.kind in ('direction', 'all'):
+                res.append(train_direction_model(a.asset, a.interval, h, a.feature_set))
+            if a.kind in ('return', 'all'):
+                res.append(train_return_model(a.asset, a.interval, h, a.feature_set))
+        _print(res)
+    elif a.cmd == 'predict':
+        _print(predict_latest(a.asset, a.interval))
+    elif a.cmd == 'refresh':
+        _print(refresh_and_predict(a.asset, a.interval, collect_polymarket=a.polymarket))
+    elif a.cmd == 'train-all':
+        from app.services.training_worker import run_once
+        _print(run_once(force=a.force))
+    elif a.cmd == 'refresh-all':
+        from app.services.data_worker import run_once as data_once
+        from app.services.prediction_worker import run_once as predict_once
+        _print({
+            'data': data_once(backfill=a.backfill, collect_polymarket=not a.no_polymarket, collect_clob=not a.no_polymarket),
+            'predictions': predict_once(),
+        })
+    elif a.cmd == 'worker':
+        if a.name == 'data':
+            from app.services.data_worker import loop, run_once
+            _print(run_once(backfill=a.backfill, collect_polymarket=not a.no_polymarket, collect_clob=not a.no_polymarket)) if a.once else loop()
+        elif a.name == 'trainer':
+            from app.services.training_worker import loop, run_once
+            _print(run_once(force=a.force)) if a.once else loop()
+        elif a.name == 'predictor':
+            from app.services.prediction_worker import loop, run_once
+            _print(run_once()) if a.once else loop()
+    elif a.cmd == 'data-status':
+        _print(data_status(a.asset, a.interval))
+    elif a.cmd == 'training-status':
+        _print(training_status(a.asset, a.interval))
+
+
+if __name__ == '__main__':
+    main()

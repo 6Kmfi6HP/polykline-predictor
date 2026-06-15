@@ -33,6 +33,15 @@ def _ensure_runtime_columns(db_path: Path) -> None:
         for name in ['data_status', 'refresh_error']:
             if name not in cols:
                 conn.execute(f'ALTER TABLE predictions ADD COLUMN {name} TEXT')
+        conn.execute('''CREATE TABLE IF NOT EXISTS training_runs (
+            id INTEGER PRIMARY KEY, asset TEXT NOT NULL, interval TEXT NOT NULL, feature_set TEXT NOT NULL,
+            status TEXT NOT NULL, started_at INTEGER, finished_at INTEGER, rows_used INTEGER,
+            models_trained INTEGER, error TEXT)''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_training_runs_asset_interval_started ON training_runs(asset, interval, started_at DESC)')
+        conn.execute('''CREATE TABLE IF NOT EXISTS worker_heartbeats (
+            name TEXT PRIMARY KEY, status TEXT NOT NULL, last_seen INTEGER NOT NULL, details_json TEXT, error TEXT)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS job_locks (
+            name TEXT PRIMARY KEY, locked_at INTEGER NOT NULL, owner TEXT)''')
         conn.commit()
 
 

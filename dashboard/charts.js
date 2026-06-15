@@ -136,6 +136,77 @@ function updateComparison(p) {
   box.textContent = text;
 }
 
+
+function workerFreshness(w) {
+  if (!w || w.age_seconds === null || w.age_seconds === undefined) return { pct: 0, label: '无心跳', cls: 'down' };
+  const age = Number(w.age_seconds);
+  const pctVal = Math.max(0, Math.min(1, 1 - age / 600));
+  let cls = 'up';
+  if (w.status === 'error' || age > 900) cls = 'down';
+  else if (w.status === 'partial' || w.status === 'starting' || w.status === 'training' || age > 300) cls = 'neutral';
+  const label = `${w.status || '-'} / ${age}s`;
+  return { pct: pctVal, label, cls };
+}
+
+function updateWorkerRow(name, worker) {
+  const fresh = workerFreshness(worker);
+  const bar = document.getElementById(`${name}WorkerBar`);
+  if (bar) {
+    bar.style.width = `${fresh.pct * 100}%`;
+    bar.className = fresh.cls;
+  }
+  setText(`${name}WorkerText`, fresh.label);
+}
+
+function latestTrainingRun(system) {
+  return system?.latest_training_run || null;
+}
+
+function buildSystemStatusText(system) {
+  const counts = system.counts || {};
+  const predAge = system.latest_prediction_age_seconds;
+  const modelCount = counts.model_registry ?? 0;
+  const featureCount = counts.feature_bars ?? 0;
+  const predictionCount = counts.predictions ?? 0;
+  const dataOk = Boolean(system.data_available);
+  const modelsOk = Boolean(system.models_available);
+  const predOk = predictionCount > 0 && (predAge === null || predAge === undefined || Number(predAge) < 600);
+  const health = dataOk && modelsOk && predOk;
+  const cls = health ? 'status good' : 'status warn';
+  const msg = `数据行 ${featureCount}，模型记录 ${modelCount}，预测记录 ${predictionCount}，最新预测延迟 ${predAge ?? '-'} 秒。`;
+  return { cls, msg: health ? `后台闭环正常：${msg}` : `后台闭环需要观察：${msg}` };
+}
+
+async function updateSystemPanel() {
+  try {
+    const system = await getJson('/api/system/status');
+    const workers = system.workers || {};
+    updateWorkerRow('data', workers['data-worker']);
+    updateWorkerRow('trainer', workers.trainer);
+    updateWorkerRow('predictor', workers.predictor);
+    const status = buildSystemStatusText(system);
+    const box = document.getElementById('systemStatus');
+    if (box) {
+      box.className = status.cls;
+      box.textContent = status.msg;
+    }
+    const trainerPhase = workers.trainer?.details?.phase;
+    const trainerTarget = workers.trainer?.details?.target;
+    const trainerAsset = workers.trainer?.details?.asset;
+    const trainerInterval = workers.trainer?.details?.interval;
+    const hint = trainerPhase
+      ? `训练状态：${trainerPhase}${trainerAsset ? ` / ${trainerAsset} ${trainerInterval || ''}` : ''}${trainerTarget ? ` / ${trainerTarget}` : ''}`
+      : '训练状态：等待下一次 heartbeat。';
+    setText('systemStatusHint', hint);
+  } catch (err) {
+    const box = document.getElementById('systemStatus');
+    if (box) {
+      box.className = 'status warn';
+      box.textContent = `系统状态读取失败：${String(err.message || err)}`;
+    }
+  }
+}
+
 function showPredictionError(err) {
   document.getElementById('hero').innerHTML = `<div class="error"><b>没有读到最新预测。</b><br/>可能还没有运行训练/推理，或当前资产周期暂无数据。错误：${String(err.message || err)}</div>`;
 }
@@ -175,6 +246,8 @@ async function refreshAll(force = true) {
   } catch (err) {
     console.error(err);
   }
+
+  await updateSystemPanel();
 }
 
 function drawHistory(rows) {
@@ -207,5 +280,5 @@ function drawHistory(rows) {
   });
 }
 
-refreshAll(true);
-setInterval(() => refreshAll(true), 30000);
+refreshAll(false);
+setInterval(() => refreshAll(false), 30000);

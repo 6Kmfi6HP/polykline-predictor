@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+import argparse
+import os
+import time
+from typing import Any, Callable
+
+from app.config import INTERVAL_MS, get_settings
+from app.features.build_feature_bar import build_and_store
+from app.models.registry import latest_model, sync_model_registry_from_artifacts
+from app.services.status import record_quality_event, record_worker_heartbeat
+from app.storage.db import connect, fetch_one
+from app.storage.migrations import init_db
+from app.training.train import train_direction_model, train_return_model
+
+WORKER_NAME = 'trainer'
+LOCK_NAME = 'training-worker'
+LOCK_TTL_SECONDS = 6 * 60 * 60
+
+
+def run_once(force: bool = False) -> dict[str, Any]:
+    init_db()
+    sync_model_registry_from_artifacts()
+    settings = get_settings()
+    owner = f'{os.uname().nodename}:{os.getpid()}:{int(time.time())}'
+    if not acquire_lock(LOCK_NAME, owner):
+        details = {'skipped': 'lock_held'}
+        record_worker_heartbeat(WORKER_NAME, status='locked', details=details)
+        return details
+    started = int(time.time())
+    summary: dict[str, Any] = {'assets': {}, 'errors': [], 'models_trained': 0, 'started_at': started, 'force': force}
+    record_worker_heartbeat(WORKER_NAME, status='training', details={'phase': 'scan_start', 'started_at': started, 'force': force})
+    try:
+        for asset in settings.train_assets:
+            summary['assets'].setdefault(asset, {})
+            for interval in settings.train_intervals:
+                _heartbeat_training(asset, interval, 'scan_asset_interval', summary)
+                item = _train_asset_interval(asset, interval, force=force, parent_summary=summary)
+                summary['assets'][asset][interval] = item
+                summary['models_trained'] += int(item.get('models_trained') or 0)
+                summary['errors'].extend(item.get('errors') or [])
+        status = 'partial' if summary['errors'] else 'ok'
+        record_worker_heartbeat(WORKER_NAME, status=status, details=summary, error='; '.join(summary['errors'][:3]) if summary['errors'] else None)
+        return summary
+    finally:
+        release_lock(LOCK_NAME, owner)
+
+
+def _train_asset_interval(asset: str, interval: str, force: bool = False, parent_summary: dict[str, Any] | None = None) -> dict[str, Any]:
+    settings = get_settings()
+    asset = asset.upper()
+    started = int(time.time())
+    rows = _joined_row_count(asset, interval)
+    result: dict[str, Any] = {'rows': rows, 'models_trained': 0, 'skipped': [], 'errors': []}
+    _heartbeat_training(asset, interval, 'row_check', parent_summary, rows=rows)
+    if rows < settings.min_train_rows:
+        result['skipped'].append(f'not_enough_rows:{rows}<{settings.min_train_rows}')
+        _insert_training_run(asset, interval, settings.train_feature_set, 'skipped', started, int(time.time()), rows, 0, '; '.join(result['skipped']))
+        return result
+
+    try:
+        result['features_labels'] = build_and_store(asset, interval)
+    except Exception as exc:
+        msg = f'feature_builder: {type(exc).__name__}: {exc}'
+        result['errors'].append(msg)
+        record_quality_event('training_worker', msg, asset=asset, interval=interval)
+
+    trainers: dict[str, Callable[[str, str, int, str], dict[str, Any]]] = {
+        'direction': train_direction_model,
+        'return': train_return_model,
+    }
+    total_targets = len([k for k in settings.train_kinds if k in trainers]) * len(settings.train_horizons)
+    target_index = 0
+    for kind in settings.train_kinds:
+        if kind not in trainers:
+            continue
+        for horizon in settings.train_horizons:
+            target_index += 1
+            target = f'future_{kind}_{horizon}'
+            _heartbeat_training(asset, interval, 'target_check', parent_summary, rows=rows, target=target, target_index=target_index, target_total=total_targets)
+            if not force and not _should_train_target(asset, interval, target):
+                result['skipped'].append(target)
+                continue
+            try:
+                _heartbeat_training(asset, interval, 'training_target', parent_summary, rows=rows, target=target, target_index=target_index, target_total=total_targets)
+                out = trainers[kind](asset, interval, int(horizon), settings.train_feature_set)
+                result.setdefault('trained_targets', []).append(out)
+                result['models_trained'] += 1
+                _heartbeat_training(asset, interval, 'target_done', parent_summary, rows=rows, target=target, target_index=target_index, target_total=total_targets, models_trained=result['models_trained'])
+            except Exception as exc:
+                msg = f'{target}: {type(exc).__name__}: {exc}'
+                result['errors'].append(msg)
+                record_quality_event('training_worker', msg, asset=asset, interval=interval)
+
+    status = 'ok' if result['models_trained'] and not result['errors'] else ('partial' if result['models_trained'] else ('error' if result['errors'] else 'skipped'))
+    _insert_training_run(asset, interval, settings.train_feature_set, status, started, int(time.time()), rows, int(result['models_trained']), '; '.join(result['errors'] or result['skipped']))
+    _heartbeat_training(asset, interval, f'asset_interval_{status}', parent_summary, rows=rows, models_trained=result['models_trained'])
+    return result
+
+
+def _heartbeat_training(asset: str, interval: str, phase: str, summary: dict[str, Any] | None = None, **extra: Any) -> None:
+    details = {
+        'phase': phase,
+        'asset': asset.upper(),
+        'interval': interval,
+        'updated_at': int(time.time()),
+    }
+    details.update(extra)
+    if summary is not None:
+        details['started_at'] = summary.get('started_at')
+        details['models_trained_so_far'] = summary.get('models_trained', 0)
+        details['errors_so_far'] = len(summary.get('errors') or [])
+        details['completed_assets'] = {a: list(v.keys()) for a, v in (summary.get('assets') or {}).items() if isinstance(v, dict)}
+    record_worker_heartbeat(WORKER_NAME, status='training', details=details)
+
+
+def _joined_row_count(asset: str, interval: str) -> int:
+    row = fetch_one('''SELECT COUNT(*) AS c
+        FROM feature_bars f JOIN labels l USING(asset, interval, bar_open_time)
+        WHERE f.asset=? AND f.interval=?''', (asset.upper(), interval))
+    return int(row['c']) if row else 0
+
+
+def _latest_bar(asset: str, interval: str) -> int | None:
+    row = fetch_one('SELECT MAX(bar_open_time) AS ts FROM feature_bars WHERE asset=? AND interval=?', (asset.upper(), interval))
+    return int(row['ts']) if row and row.get('ts') is not None else None
+
+
+def _should_train_target(asset: str, interval: str, target: str) -> bool:
+    settings = get_settings()
+    row = latest_model(asset, interval, target)
+    if not row:
+        return True
+    latest_bar = _latest_bar(asset, interval)
+    trained_until = row.get('trained_until')
+    if latest_bar is None or trained_until is None:
+        return True
+    interval_ms = INTERVAL_MS.get(interval, 300_000)
+    min_delta = int(settings.retrain_min_new_rows) * int(interval_ms)
+    return int(latest_bar) - int(trained_until) >= min_delta
+
+
+def _insert_training_run(asset: str, interval: str, feature_set: str, status: str, started: int, finished: int, rows: int, models: int, error: str | None) -> None:
+    with connect() as conn:
+        conn.execute('''INSERT INTO training_runs
+            (asset, interval, feature_set, status, started_at, finished_at, rows_used, models_trained, error)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+            (asset.upper(), interval, feature_set, status, started, finished, rows, models, error))
+        conn.commit()
+
+
+def acquire_lock(name: str, owner: str) -> bool:
+    now = int(time.time())
+    with connect() as conn:
+        row = conn.execute('SELECT locked_at, owner FROM job_locks WHERE name=?', (name,)).fetchone()
+        if row and now - int(row['locked_at']) < LOCK_TTL_SECONDS:
+            return False
+        conn.execute('INSERT INTO job_locks(name, locked_at, owner) VALUES(?, ?, ?) ON CONFLICT(name) DO UPDATE SET locked_at=excluded.locked_at, owner=excluded.owner', (name, now, owner))
+        conn.commit()
+        return True
+
+
+def release_lock(name: str, owner: str) -> None:
+    with connect() as conn:
+        conn.execute('DELETE FROM job_locks WHERE name=? AND owner=?', (name, owner))
+        conn.commit()
+
+
+def clear_lock(name: str) -> int:
+    # The Docker deployment runs a single trainer service. If the container is
+    # recreated while a model fit is running, SQLite keeps the old lock but the
+    # old process is gone. Clear this service-owned lock on startup so training
+    # can recover immediately after restart instead of waiting for LOCK_TTL.
+    with connect() as conn:
+        cur = conn.execute('DELETE FROM job_locks WHERE name=?', (name,))
+        conn.commit()
+        return int(cur.rowcount or 0)
+
+
+def loop() -> None:
+    init_db()
+    settings = get_settings()
+    cleared = clear_lock(LOCK_NAME)
+    if cleared:
+        record_worker_heartbeat(WORKER_NAME, status='recovered', details={'cleared_stale_locks': cleared})
+    if not settings.training_enabled:
+        record_worker_heartbeat(WORKER_NAME, status='disabled', details={})
+        return
+    delay = max(0, int(settings.training_start_delay_seconds))
+    if delay:
+        record_worker_heartbeat(WORKER_NAME, status='starting', details={'start_delay_seconds': delay})
+        time.sleep(delay)
+    record_worker_heartbeat(WORKER_NAME, status='training', details={'phase': 'loop_ready'})
+    while True:
+        try:
+            summary = run_once(force=False)
+            status = 'ok' if not summary.get('errors') else 'partial'
+            record_worker_heartbeat(WORKER_NAME, status=status, details={**summary, 'next_sleep_seconds': settings.training_interval_seconds})
+        except Exception as exc:
+            msg = f'{type(exc).__name__}: {exc}'
+            record_quality_event('training_worker', msg)
+            record_worker_heartbeat(WORKER_NAME, status='error', details={}, error=msg)
+        time.sleep(max(60, int(settings.training_interval_seconds)))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--once', action='store_true')
+    parser.add_argument('--force', action='store_true')
+    args = parser.parse_args()
+    if args.once:
+        print(run_once(force=args.force))
+    else:
+        loop()
+
+
+if __name__ == '__main__':
+    main()

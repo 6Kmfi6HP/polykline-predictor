@@ -163,6 +163,12 @@ CREATE TABLE IF NOT EXISTS predictions (
     pred_return_1 REAL,
     pred_return_3 REAL,
     pred_return_5 REAL,
+    latest_price REAL,
+    pred_price_1 REAL,
+    pred_price_3 REAL,
+    pred_price_5 REAL,
+    data_status TEXT,
+    refresh_error TEXT,
     confidence REAL,
     pm_up_prob REAL,
     pm_edge REAL,
@@ -177,4 +183,32 @@ CREATE TABLE IF NOT EXISTS data_quality_events (
     severity TEXT NOT NULL,
     message TEXT NOT NULL,
     ts INTEGER DEFAULT (strftime('%s','now'))
+);
+
+CREATE TABLE IF NOT EXISTS training_runs (
+    id INTEGER PRIMARY KEY,
+    asset TEXT NOT NULL,
+    interval TEXT NOT NULL,
+    feature_set TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    rows_used INTEGER,
+    models_trained INTEGER,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_training_runs_asset_interval_started ON training_runs(asset, interval, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS worker_heartbeats (
+    name TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    last_seen INTEGER NOT NULL,
+    details_json TEXT,
+    error TEXT
+);
+
+CREATE TABLE IF NOT EXISTS job_locks (
+    name TEXT PRIMARY KEY,
+    locked_at INTEGER NOT NULL,
+    owner TEXT
 );
