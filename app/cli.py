@@ -15,6 +15,7 @@ from app.models.registry import clean_legacy_model_registry_versions, sync_model
 from app.services.realtime import refresh_and_predict
 from app.services.status import data_quality_events, data_status, system_status, table_counts, training_status, worker_health, worker_status
 from app.storage.migrations import init_db
+from app.storage.retention import RetentionConfig, cleanup_retention
 from app.training.feature_set_candidates import resolve_feature_set_candidates
 from app.training.feature_set_recommendations import recommend_feature_sets
 from app.training.train import train_direction_model, train_return_model
@@ -151,6 +152,14 @@ def main() -> None:
     x.add_argument('--metric')
     x.add_argument('--limit', type=int, default=100)
 
+    x = sub.add_parser('retention-cleanup')
+    x.add_argument('--apply', action='store_true', help='delete matched rows/files; default is dry-run')
+    x.add_argument('--prediction-days', type=int)
+    x.add_argument('--orderbook-days', type=int)
+    x.add_argument('--data-quality-days', type=int)
+    x.add_argument('--data-quality-max-rows', type=int)
+    x.add_argument('--model-keep-recent', type=int)
+
     x = sub.add_parser('feature-set-candidates')
     x.add_argument('--asset')
     x.add_argument('--interval')
@@ -262,6 +271,16 @@ def main() -> None:
             expanding=a.expanding,
             persist=a.persist,
         ))
+    elif a.cmd == 'retention-cleanup':
+        defaults = RetentionConfig.from_settings()
+        cfg = RetentionConfig(
+            prediction_days=a.prediction_days if a.prediction_days is not None else defaults.prediction_days,
+            orderbook_days=a.orderbook_days if a.orderbook_days is not None else defaults.orderbook_days,
+            data_quality_days=a.data_quality_days if a.data_quality_days is not None else defaults.data_quality_days,
+            data_quality_max_rows=a.data_quality_max_rows if a.data_quality_max_rows is not None else defaults.data_quality_max_rows,
+            model_keep_recent=a.model_keep_recent if a.model_keep_recent is not None else defaults.model_keep_recent,
+        )
+        _print(cleanup_retention(config=cfg, dry_run=not a.apply))
     elif a.cmd == 'feature-set-recommendations':
         _print(recommend_feature_sets(
             asset=a.asset,

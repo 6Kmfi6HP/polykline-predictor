@@ -15,6 +15,8 @@ services:
     <<: *polykline-common
     container_name: polykline-api
     command: uvicorn app.api.server:app --host 0.0.0.0 --port 8088
+    cpus: "${POLYKLINE_API_CPUS:-1.0}"
+    mem_limit: "${POLYKLINE_API_MEMORY:-768m}"
     ports:
       - "8088:8088"
     healthcheck:
@@ -28,6 +30,8 @@ services:
     <<: *polykline-common
     container_name: polykline-data-worker
     command: python -m app.services.data_worker
+    cpus: "${POLYKLINE_DATA_WORKER_CPUS:-0.75}"
+    mem_limit: "${POLYKLINE_DATA_WORKER_MEMORY:-512m}"
     healthcheck:
       test: ["CMD", "python", "-m", "app.cli", "worker-health", "--name", "data-worker", "--quiet"]
       interval: 30s
@@ -42,6 +46,8 @@ services:
     <<: *polykline-common
     container_name: polykline-trainer
     command: python -m app.services.training_worker
+    cpus: "${POLYKLINE_TRAINER_CPUS:-2.0}"
+    mem_limit: "${POLYKLINE_TRAINER_MEMORY:-2g}"
     healthcheck:
       test: ["CMD", "python", "-m", "app.cli", "worker-health", "--name", "trainer", "--quiet"]
       interval: 60s
@@ -56,6 +62,8 @@ services:
     <<: *polykline-common
     container_name: polykline-predictor-worker
     command: python -m app.services.prediction_worker
+    cpus: "${POLYKLINE_PREDICTOR_CPUS:-0.75}"
+    mem_limit: "${POLYKLINE_PREDICTOR_MEMORY:-768m}"
     healthcheck:
       test: ["CMD", "python", "-m", "app.cli", "worker-health", "--name", "predictor", "--quiet"]
       interval: 30s

@@ -147,6 +147,13 @@ class Settings:
     ablation_targets: list[str] = field(default_factory=lambda: _csv_text_env('POLYKLINE_ABLATION_TARGETS', ''))
     ablation_baseline_feature_set: str = os.getenv('POLYKLINE_ABLATION_BASELINE_FEATURE_SET', 'kline_ta')
 
+    # Retention cleanup. The CLI defaults to dry-run; deletion requires --apply.
+    retention_prediction_days: int = _int_env('POLYKLINE_RETENTION_PREDICTION_DAYS', '30')
+    retention_orderbook_days: int = _int_env('POLYKLINE_RETENTION_ORDERBOOK_DAYS', '7')
+    retention_data_quality_days: int = _int_env('POLYKLINE_RETENTION_DATA_QUALITY_DAYS', '30')
+    retention_data_quality_max_rows: int = _int_env('POLYKLINE_RETENTION_DATA_QUALITY_MAX_ROWS', '1000')
+    retention_model_keep_recent: int = _int_env('POLYKLINE_RETENTION_MODEL_KEEP_RECENT', '3')
+
     # Prediction worker
     predictor_enabled: bool = _bool_env('POLYKLINE_PREDICTOR_ENABLED', '1')
     predict_refresh_seconds: int = _int_env('POLYKLINE_PREDICT_REFRESH_SECONDS', '60')

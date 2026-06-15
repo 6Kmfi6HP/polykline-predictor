@@ -671,6 +671,23 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ Dashboard worker 行显示 stale / degraded / error / missing 状态。
 5. ✅ partial worker 状态只标记为 degraded，不让外部 API 临时失败直接造成容器 unhealthy。
 
+### 第 11 个提交：Docker 资源限制（✅ 已完成，2026-06-16）
+
+1. ✅ `docker-compose.yml` 为 api / data-worker / trainer / predictor 添加 CPU 与 memory budget。
+2. ✅ `.env.example` 记录可覆盖资源预算变量。
+3. ✅ trainer 默认限制为 `2.0` CPU / `2g` memory，LightGBM 默认 `POLYKLINE_LIGHTGBM_N_JOBS=1` 保持不变。
+4. ✅ data-worker / predictor 使用较低资源预算，降低训练期间对 API 响应的影响。
+5. ✅ 增加测试，防止资源限制配置被移除。
+
+### 第 12 个提交：retention policy dry-run CLI（✅ 已完成，2026-06-16）
+
+1. ✅ 新增 `app/storage/retention.py`，实现 predictions、Polymarket orderbook snapshots、data_quality_events、model_registry/artifacts 的保留策略。
+2. ✅ 新增 `python -m app.cli retention-cleanup`，默认 dry-run；只有传 `--apply` 才会删除匹配数据。
+3. ✅ `.env.example` 与 `app/config.py` 记录 retention 默认策略：predictions 30 天、orderbook 7 天、data quality 30 天 / 1000 条、每 target 保留最近 3 个候选模型。
+4. ✅ 清理模型时始终保留 `active_models` 指向的 artifact，并额外保留每个 asset / interval / target 最近 K 个候选。
+5. ✅ predictions 清理保留每个 asset / interval 的最新一条，避免 cleanup 后 latest prediction 状态页直接空洞。
+6. ✅ 新增 synthetic tests 覆盖 dry-run/apply、最新 prediction 保留、active model artifact 保留和 stale candidate artifact 删除。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -1735,3 +1752,79 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 ### 下一步
 
 继续 P2-B / G2 资源限制，或先观察 worker healthcheck 在长周期 trainer sleep 下是否保持 healthy。建议下一小步为 G2：在 `docker-compose.yml` / `.env.example` 中加入 trainer/data/predictor 资源限制，并复核训练期间 API 响应。
+
+## 29. 2026-06-16 执行记录：Docker 资源限制
+
+执行范围：完成 P2-B / Task G2。只增加 Docker Compose CPU / memory budget 和配置说明，不修改训练算法、采集逻辑、预测逻辑或交易相关路径。
+
+### 完成内容
+
+- 更新 `docker-compose.yml`：
+  - `api`: `POLYKLINE_API_CPUS`，默认 `1.0`；`POLYKLINE_API_MEMORY`，默认 `768m`。
+  - `data-worker`: `POLYKLINE_DATA_WORKER_CPUS`，默认 `0.75`；`POLYKLINE_DATA_WORKER_MEMORY`，默认 `512m`。
+  - `trainer`: `POLYKLINE_TRAINER_CPUS`，默认 `2.0`；`POLYKLINE_TRAINER_MEMORY`，默认 `2g`。
+  - `predictor`: `POLYKLINE_PREDICTOR_CPUS`，默认 `0.75`；`POLYKLINE_PREDICTOR_MEMORY`，默认 `768m`。
+- 更新 `.env.example`：记录上述可覆盖资源预算变量。
+- 保持 `POLYKLINE_LIGHTGBM_N_JOBS=1`，避免 LightGBM 后台训练抢满 CPU。
+- 新增 `tests/test_docker_resource_limits.py`：覆盖 Compose 中四个服务均存在 `cpus` / `mem_limit`，并覆盖 `.env.example` 记录资源预算与 LightGBM jobs。
+- 更新推荐执行顺序：新增第 11 个提交，并标记 Docker 资源限制完成。
+
+### 验证结果
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest tests/test_docker_resource_limits.py -q`：通过，`2 passed`。
+- 本地 compile：`uv run --with pytest -- python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest -- python -m pytest -q`：通过。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose config` 确认 resource settings 已渲染到 `cpus` / `mem_limit`。
+- Docker：本轮只改 Compose 与 env example，无需 rebuild image；已 recreate `api,data-worker,trainer,predictor` 应用资源限制。
+- Docker：`docker compose ps`：四服务为 `healthy`。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过。
+- Docker：容器内 `compileall app`、`scripts`、`tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过。
+- `/api/health`：通过。
+- `/api/system/status`：通过。
+- `/api/workers/status`：通过。
+- `/api/workers/health`：通过。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m` 返回 `data_status='ok'`。
+
+### 下一步
+
+继续 P2-B / G3 retention policy。建议先做纯清理模块和 dry-run CLI，确保不会删除 active model artifact，且清理前后 `/api/predictions/latest` 正常。
+
+## 30. 2026-06-16 执行记录：retention policy dry-run CLI
+
+执行范围：推进 P2-B / Task G3 的安全落地切片。新增纯清理模块、显式 CLI、配置项和测试；默认不自动挂入 worker，不执行 live delete，不修改训练、预测、采集算法或交易相关路径。
+
+### 完成内容
+
+- 新增 `app/storage/retention.py`：
+  - `predictions`：按 `ts` 保留最近 N 天，同时保留每个 asset / interval 的最新 prediction row。
+  - `polymarket_orderbook_snapshots`：按采样 `ts` 保留最近 N 天。
+  - `data_quality_events`：按 N 天与最近 N 条双条件清理。
+  - `model_registry` / `models/` artifact：保留 `active_models` 指向的模型，并保留每个 asset / interval / target 最近 K 个候选；只删除位于 configured model_dir 内的安全路径。
+  - 删除按 500 id 分批执行，避免 SQLite 参数数量限制。
+- 更新 `app/cli.py`：新增 `python -m app.cli retention-cleanup`。
+  - 默认 dry-run。
+  - `--apply` 才执行删除。
+  - 支持覆盖 `--prediction-days`、`--orderbook-days`、`--data-quality-days`、`--data-quality-max-rows`、`--model-keep-recent`。
+- 更新 `app/config.py` 与 `.env.example`：新增 retention 默认配置。
+- 新增 `tests/test_retention.py`：覆盖 dry-run/apply、latest prediction 保留、orderbook/event 清理、active model artifact 保留、stale model artifact 删除。
+- 更新推荐执行顺序：新增第 12 个提交，并标记 retention dry-run CLI 完成。
+
+### 验证结果
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest tests/test_retention.py -q`：通过。
+- 本地相关测试：`uv run --with pytest -- python -m pytest -q tests/test_retention.py tests/test_storage.py tests/test_model_registry.py`：通过。
+- 本地 compile + 全量测试：`uv run --with pytest -- python -m compileall app scripts tests && uv run --with pytest -- python -m pytest -q`：通过。
+- CLI dry-run：`uv run --with pytest -- python -m app.cli retention-cleanup --prediction-days 30 --orderbook-days 7 --data-quality-days 30 --data-quality-max-rows 1000 --model-keep-recent 3`：通过，`dry_run=true`，删除数均为 0。
+- 当前 live DB dry-run 观察：`predictions/orderbook/data_quality_events` 均无匹配删除；model registry 有旧候选匹配，但 dry-run 未删除。未执行 `--apply`。
+- `docker compose config --quiet`：通过。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m` 返回 `data_status='ok'`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker image 未在本步骤 rebuild；部署此 CLI 到容器需要后续 rebuild。
+
+### 下一步
+
+继续 G3 的可选自动化部分：增加默认关闭的 maintenance/data-worker 周期调度与锁，或转入 CLOB aggregation 纯函数实现。若启用 retention apply，必须先确认 `active_models` 已有有效 champion row，避免只保留 recent candidates 而没有 champion 保护。
+
