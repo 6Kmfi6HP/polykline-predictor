@@ -15,7 +15,7 @@ from app.services.realtime import refresh_and_predict
 from app.services.status import data_quality_events, data_status, system_status, table_counts, training_status, worker_status
 from app.storage.migrations import init_db
 from app.training.train import train_direction_model, train_return_model
-from app.training.walk_forward import recent_walk_forward_runs, walk_forward_validate
+from app.training.walk_forward import DEFAULT_ABLATION_FEATURE_SETS, recent_walk_forward_runs, walk_forward_feature_set_ablation, walk_forward_validate
 
 
 def _print(obj: Any) -> None:
@@ -122,6 +122,20 @@ def main() -> None:
     x.add_argument('--target')
     x.add_argument('--limit', type=int, default=20)
 
+    x = sub.add_parser('walk-forward-ablation')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+    x.add_argument('--target', required=True)
+    x.add_argument('--feature-sets', default=','.join(DEFAULT_ABLATION_FEATURE_SETS))
+    x.add_argument('--baseline-feature-set', default='kline_ta')
+    x.add_argument('--train-size', type=int, default=2000)
+    x.add_argument('--test-size', type=int, default=288)
+    x.add_argument('--step-size', type=int, default=288)
+    x.add_argument('--gap-bars', type=int, default=0)
+    x.add_argument('--max-train-size', type=int)
+    x.add_argument('--expanding', action='store_true')
+    x.add_argument('--persist', action='store_true')
+
     a = p.parse_args()
     if a.cmd == 'init-db':
         print(init_db())
@@ -202,6 +216,22 @@ def main() -> None:
         ))
     elif a.cmd == 'walk-forward-runs':
         _print(recent_walk_forward_runs(a.asset, a.interval, a.target, a.limit))
+    elif a.cmd == 'walk-forward-ablation':
+        feature_sets = [x.strip() for x in a.feature_sets.split(',') if x.strip()]
+        _print(walk_forward_feature_set_ablation(
+            a.asset,
+            a.interval,
+            a.target,
+            feature_sets=feature_sets,
+            baseline_feature_set=a.baseline_feature_set,
+            train_size=a.train_size,
+            test_size=a.test_size,
+            step_size=a.step_size,
+            gap_bars=a.gap_bars,
+            max_train_size=a.max_train_size,
+            expanding=a.expanding,
+            persist=a.persist,
+        ))
 
 
 if __name__ == '__main__':

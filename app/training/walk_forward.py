@@ -6,10 +6,13 @@ from typing import Any
 
 import numpy as np
 from app.storage.db import connect, fetch_all
-from app.training.build_dataset import load_dataset
+from app.training.build_dataset import FEATURE_SETS, load_dataset
 from app.training.evaluate import evaluate_classifier, evaluate_regressor
 from app.training.train import LGBMClassifier, LGBMRegressor, _prob_up
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
+
+DEFAULT_ABLATION_FEATURE_SETS = ('kline_basic', 'kline_ta', 'kline_pm_prob', 'kline_pm_orderbook', 'kline_futures', 'all')
+LOWER_IS_BETTER_METRICS = {'brier_score', 'mae', 'rmse'}
 
 
 def walk_forward_validate(
@@ -104,6 +107,145 @@ def recent_walk_forward_runs(asset: str | None = None, interval: str | None = No
     for row in rows:
         _decode_metrics(row)
     return rows
+
+
+def walk_forward_feature_set_ablation(
+    asset: str,
+    interval: str,
+    target: str,
+    feature_sets: list[str] | tuple[str, ...] | None = None,
+    baseline_feature_set: str = 'kline_ta',
+    train_size: int = 2000,
+    test_size: int = 288,
+    step_size: int = 288,
+    gap_bars: int = 0,
+    max_train_size: int | None = None,
+    expanding: bool = False,
+    persist: bool = False,
+) -> dict[str, Any]:
+    asset = asset.upper()
+    selected = list(feature_sets or DEFAULT_ABLATION_FEATURE_SETS)
+    if baseline_feature_set not in selected:
+        selected.insert(0, baseline_feature_set)
+    selected = list(dict.fromkeys(selected))
+    unknown = [feature_set for feature_set in selected if feature_set not in FEATURE_SETS]
+    if unknown:
+        raise ValueError(f'unknown feature_set(s): {unknown}')
+    runs: list[dict[str, Any]] = []
+    for feature_set in selected:
+        try:
+            run = walk_forward_validate(
+                asset,
+                interval,
+                target,
+                feature_set=feature_set,
+                train_size=train_size,
+                test_size=test_size,
+                step_size=step_size,
+                gap_bars=gap_bars,
+                max_train_size=max_train_size,
+                expanding=expanding,
+                persist=persist,
+                model_version=f'ablation:{feature_set}',
+            )
+            runs.append({
+                'feature_set': feature_set,
+                'status': 'ok',
+                'run_id': run.get('run_id'),
+                'fold_count': run.get('fold_count'),
+                'summary': run.get('summary') or {},
+                'baseline_metrics': run.get('baseline_metrics') or {},
+                'candidate_vs_baseline': run.get('candidate_vs_baseline') or {},
+            })
+        except Exception as exc:
+            runs.append({
+                'feature_set': feature_set,
+                'status': 'error',
+                'error': f'{type(exc).__name__}: {exc}',
+            })
+    comparison = _compare_ablation_runs(runs, baseline_feature_set)
+    return {
+        'asset': asset,
+        'interval': interval,
+        'target': target,
+        'feature_sets': selected,
+        'baseline_feature_set': baseline_feature_set,
+        'train_size': int(train_size),
+        'test_size': int(test_size),
+        'step_size': int(step_size),
+        'gap_bars': int(gap_bars),
+        'max_train_size': int(max_train_size) if max_train_size is not None else None,
+        'expanding': bool(expanding),
+        'persist': bool(persist),
+        'runs': runs,
+        'comparison': comparison,
+        'best_by_metric': _best_ablation_by_metric(runs),
+    }
+
+
+def _compare_ablation_runs(runs: list[dict[str, Any]], baseline_feature_set: str) -> dict[str, Any]:
+    baseline = next((row for row in runs if row.get('feature_set') == baseline_feature_set and row.get('status') == 'ok'), None)
+    if not baseline:
+        return {'status': 'error', 'error': f'baseline feature_set {baseline_feature_set} did not produce an ok run'}
+    baseline_means = _summary_metric_means(baseline.get('summary') or {})
+    out: dict[str, Any] = {'status': 'ok', 'baseline_feature_set': baseline_feature_set, 'feature_sets': {}}
+    for row in runs:
+        feature_set = row.get('feature_set')
+        if row.get('status') != 'ok':
+            out['feature_sets'][feature_set] = {'status': 'error', 'error': row.get('error')}
+            continue
+        means = _summary_metric_means(row.get('summary') or {})
+        metrics: dict[str, Any] = {}
+        for metric, value in means.items():
+            baseline_value = baseline_means.get(metric)
+            if baseline_value is None:
+                continue
+            if metric in LOWER_IS_BETTER_METRICS:
+                delta = baseline_value - value
+                improved = value <= baseline_value
+                direction = 'lower_is_better'
+            else:
+                delta = value - baseline_value
+                improved = value >= baseline_value
+                direction = 'higher_is_better'
+            metrics[metric] = {
+                'candidate_mean': value,
+                'baseline_mean': baseline_value,
+                'delta_vs_baseline_feature_set': float(delta),
+                'candidate_improved': bool(improved),
+                'direction': direction,
+            }
+        out['feature_sets'][feature_set] = {'status': 'ok', 'metrics': metrics}
+    return out
+
+
+def _best_ablation_by_metric(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    metric_values: dict[str, list[tuple[str, float]]] = {}
+    for row in runs:
+        if row.get('status') != 'ok':
+            continue
+        for metric, value in _summary_metric_means(row.get('summary') or {}).items():
+            metric_values.setdefault(metric, []).append((row['feature_set'], value))
+    best: dict[str, Any] = {}
+    for metric, values in metric_values.items():
+        if metric in LOWER_IS_BETTER_METRICS:
+            feature_set, value = min(values, key=lambda x: x[1])
+            direction = 'lower_is_better'
+        else:
+            feature_set, value = max(values, key=lambda x: x[1])
+            direction = 'higher_is_better'
+        best[metric] = {'feature_set': feature_set, 'mean': value, 'direction': direction}
+    return best
+
+
+def _summary_metric_means(summary: dict[str, Any]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for metric, stats in summary.items():
+        if metric == 'candidate_vs_baseline':
+            continue
+        if isinstance(stats, dict) and stats.get('mean') is not None:
+            out[metric] = float(stats['mean'])
+    return out
 
 
 def _walk_forward_validate(

@@ -630,10 +630,10 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 3. ✅ 保存 feature importance 和 validation curve。
 4. ✅ API 展示 top feature importance。
 
-### 第 6 个提交：feature ablation
+### 第 6 个提交：feature ablation（进行中，已完成手动 CLI/API 批量 walk-forward，2026-06-15）
 
-1. 批量跑 feature_set walk-forward。
-2. 输出相对增益。
+1. ✅ 批量跑 feature_set walk-forward。
+2. ✅ 输出相对增益。
 3. 将 gating 默认候选 feature_set 从固定 `all` 改为“最近评估最优且通过 gate”。
 
 ## 6. 验收命令
@@ -1232,3 +1232,54 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 - 第 6 个提交 “feature ablation” 仍未开始。
 
 下一步建议：进入“第 6 个提交：feature ablation”，先实现一个手动 CLI/API 批量 feature_set walk-forward，对同一 asset / interval / target 比较 `kline_ta`、`kline_pm_prob`、`kline_pm_orderbook`、`kline_futures`、`all` 等特征集。
+
+## 20. 2026-06-15 执行记录：第 6 个提交 feature-set ablation 手动评估
+
+执行范围：进入“第 6 个提交：feature ablation”的第一小步，新增手动 CLI/API 批量 feature_set walk-forward，用于对同一 asset / interval / target 比较不同特征集表现。没有接入后台 worker 自动消融，避免增加训练压力。
+
+完成内容：
+
+- 更新 `app/training/walk_forward.py`：
+  - 新增 `DEFAULT_ABLATION_FEATURE_SETS`：`kline_basic`、`kline_ta`、`kline_pm_prob`、`kline_pm_orderbook`、`kline_futures`、`all`。
+  - 新增 `walk_forward_feature_set_ablation(...)`。
+  - 对每个 feature_set 使用相同的 walk-forward 参数执行评估。
+  - 每个 feature_set 独立记录 `status=ok/error`，单个特征集失败不会中断整次 ablation。
+  - 输出相对 `baseline_feature_set` 的逐指标 delta，低越好的指标包括 `brier_score`、`mae`、`rmse`。
+  - 输出 `best_by_metric`，便于快速看每个指标下最优 feature_set。
+- 更新 `app/cli.py`：
+  - 新增 `python -m app.cli walk-forward-ablation ...`。
+  - 支持 `--feature-sets`、`--baseline-feature-set`、`--train-size`、`--test-size`、`--step-size`、`--gap-bars`、`--persist` 等参数。
+- 更新 `app/api/server.py`：
+  - 新增 `POST /api/models/walk-forward/ablation`。
+  - 默认不持久化，显式 `persist=true` 时才写入 `walk_forward_runs`。
+- 新增 `tests/test_walk_forward_ablation.py`：
+  - 覆盖相对 baseline feature_set 的增益计算。
+  - 覆盖低越好 / 高越好指标方向。
+  - 覆盖 feature_set 错误隔离。
+  - 覆盖 baseline feature_set 失败时返回结构化错误。
+
+验证结果：
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest -q tests/test_walk_forward_ablation.py tests/test_walk_forward.py`：通过，`6 passed`。
+- 本地 compile/test：`uv run --with pytest -- python -m compileall app scripts tests && uv run --with pytest -- python -m pytest -q`：通过，`33 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api`：通过，`api` 已重建 / 重启。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，`33 passed`。
+- CLI smoke：`docker compose exec -T api python -m app.cli walk-forward-ablation --asset BTC --interval 5m --target future_direction_1 --feature-sets kline_ta,all --baseline-feature-set kline_ta --train-size 80 --test-size 10 --step-size 500 --gap-bars 1`：通过，`kline_ta` 和 `all` 均 `status=ok`，`fold_count=3`，`comparison_status=ok`。
+- API smoke：`POST /api/models/walk-forward/ablation?...`：通过，返回相同 feature_sets 和 `comparison_status=ok`。
+- `/api/health`：返回 `{"ok": true}`。
+- `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=499`、`predictions=632`、`training_runs=81`。
+- `/api/workers/status`：返回 `data-worker`、`predictor`、`trainer` 三个 worker heartbeat。
+- `docker compose ps`：四服务仍运行，`api` healthy。
+
+遗留风险：
+
+- 本轮只实现手动 ablation，不会自动写入 worker 调度，也不会改变 gating 默认 feature_set。
+- 不同 feature_set 当前通过相同参数调用 walk-forward，fold 边界由相同数据长度和参数保证；如果未来某些 feature_set 改成 dropna 行为，需要显式固定 fold 边界。
+- `persist=true` 会为每个 feature_set 写入一条 `walk_forward_runs`，使用时需注意数据库增长。
+
+下一步建议：继续第 6 个提交的小步推进：基于最近 ablation 结果选择“候选 feature_set”，但暂不自动修改 trainer 默认；先新增读取最近 ablation / walk-forward 结果的推荐函数，输出每个 target 推荐 feature_set 和理由。
