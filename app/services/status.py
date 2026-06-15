@@ -103,6 +103,17 @@ def data_status(asset: str | None = None, interval: str | None = None) -> dict[s
     }
 
 
+
+def data_quality_events(limit: int = 20, severity: str | None = None) -> list[dict[str, Any]]:
+    limit = max(1, min(int(limit), 200))
+    if severity:
+        return fetch_all(
+            'SELECT * FROM data_quality_events WHERE severity=? ORDER BY ts DESC, id DESC LIMIT ?',
+            (severity, limit),
+        )
+    return fetch_all('SELECT * FROM data_quality_events ORDER BY ts DESC, id DESC LIMIT ?', (limit,))
+
+
 def training_status(asset: str | None = None, interval: str | None = None) -> dict[str, Any]:
     where = []
     params: list[Any] = []

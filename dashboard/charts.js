@@ -137,6 +137,43 @@ function updateComparison(p) {
 }
 
 
+
+function eventSeverityClass(severity) {
+  const s = String(severity || '').toLowerCase();
+  if (s === 'error' || s === 'critical') return 'error';
+  if (s === 'warn' || s === 'warning') return 'warn';
+  return '';
+}
+
+function shortMessage(message, maxLen = 280) {
+  const text = String(message || '-');
+  return text.length > maxLen ? `${text.slice(0, maxLen)}…` : text;
+}
+
+async function updateQualityEvents() {
+  const box = document.getElementById('qualityEvents');
+  if (!box) return;
+  try {
+    const events = await getJson('/api/data-quality/events?limit=8');
+    if (!events.length) {
+      box.innerHTML = '<div class="status good">暂无数据质量事件。后台采集、训练和预测没有记录异常。</div>';
+      return;
+    }
+    box.innerHTML = events.map(e => {
+      const cls = eventSeverityClass(e.severity);
+      const when = e.ts ? new Date(Number(e.ts) * 1000).toLocaleString() : '-';
+      const scope = [e.asset, e.interval].filter(Boolean).join(' / ') || 'global';
+      return `<div class="event-item ${cls}">
+        <div class="event-head"><span>${e.source || '-'}</span><span>${String(e.severity || '-').toUpperCase()}</span></div>
+        <div class="event-meta">${scope} · ${when}</div>
+        <div class="event-msg">${shortMessage(e.message)}</div>
+      </div>`;
+    }).join('');
+  } catch (err) {
+    box.innerHTML = `<div class="status warn">数据质量事件读取失败：${String(err.message || err)}</div>`;
+  }
+}
+
 function workerFreshness(w) {
   if (!w || w.age_seconds === null || w.age_seconds === undefined) return { pct: 0, label: '无心跳', cls: 'down' };
   const age = Number(w.age_seconds);
@@ -248,6 +285,7 @@ async function refreshAll(force = true) {
   }
 
   await updateSystemPanel();
+  await updateQualityEvents();
 }
 
 function drawHistory(rows) {

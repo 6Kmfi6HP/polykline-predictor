@@ -186,6 +186,24 @@
     }
     .error { border:1px solid rgba(255,100,124,.45); background:rgba(255,100,124,.08); color:#ffd9df; padding:14px; border-radius:14px; line-height: 1.55; }
 
+    .event-list { display:grid; gap:10px; }
+    .event-item {
+      display:grid;
+      gap:8px;
+      padding:12px;
+      border-radius:14px;
+      background:rgba(255,255,255,.045);
+      border:1px solid rgba(255,255,255,.08);
+      color:#dce7fb;
+      min-width:0;
+    }
+    .event-item.error { border-color:rgba(255,100,124,.35); background:rgba(255,100,124,.06); }
+    .event-item.warn { border-color:rgba(247,201,72,.35); background:rgba(247,201,72,.06); }
+    .event-head { display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; font-weight:800; }
+    .event-meta { color:var(--muted); font-size:12px; line-height:1.4; }
+    .event-msg { color:#cbd7ee; font-size:13px; line-height:1.45; overflow-wrap:anywhere; }
+
+
     @media (max-width: 1100px) {
       .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .section-grid { grid-template-columns: 1fr; }
@@ -303,6 +321,14 @@
         <div id="systemStatus" class="status">正在读取系统状态。</div>
         <p id="systemStatusHint" class="muted" style="margin-top:10px">这里用于判断是否真的在后台自动采集、训练和预测。</p>
       </article>
+    </section>
+
+    <section class="card">
+      <h2>最近数据质量事件</h2>
+      <p class="muted" style="margin-bottom:12px">这里展示后台采集、训练、预测过程中记录的最近异常。单次 DNS / 网络错误通常会自动重试；连续出现才需要处理。</p>
+      <div id="qualityEvents" class="event-list">
+        <div class="status">正在读取最近事件。</div>
+      </div>
     </section>
 
     <section class="card chart-card">

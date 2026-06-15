@@ -171,3 +171,37 @@ P0 已推进到可运行状态：
 - 修复 trainer 容器重启后旧 `job_locks` 残留导致新 trainer 显示 `lock_held` 的问题：trainer 启动时会清理自身服务锁并写入 `recovered` heartbeat。
 - 训练 worker 在训练过程中持续写 heartbeat，Dashboard 可以看到当前训练 phase / asset / interval / target。
 - `model_registry` 同步逻辑优先使用带 `trained_until` 的新模型，并清理旧数字版 `model_version` 噪音。
+
+### 2026-06-15 下一步执行记录：Dashboard 数据质量事件
+
+执行前验证：
+
+- `git status --short`：工作区干净，上一阶段提交为 `be65b92 feat: add dockerized background workers`。
+- `docker compose ps`：`api` healthy，`data-worker` / `trainer` / `predictor` 均运行。
+- `/api/health`：正常。
+- `/api/counts`：数据、模型、预测、训练记录均存在并增长。
+- `/api/workers/status`：worker 无错误。
+- `/api/data/status`：已有 `recent_events` 可用于展示。
+
+执行内容：
+
+- 新增 `GET /api/data-quality/events`，支持 `limit` 与 `severity` 参数。
+- 新增 CLI：`python -m app.cli data-quality-events --limit 20 [--severity error]`。
+- Dashboard 新增“最近数据质量事件”卡片，展示 source / severity / asset / interval / time / message。
+- 前端增加 `updateQualityEvents()`，每次页面刷新时同步更新最近异常列表。
+
+验证结果：
+
+- `/api/data-quality/events?limit=3`：正常返回最近 3 条事件。
+- Dashboard HTML 已包含 `qualityEvents` 与“最近数据质量事件”。
+- `/static/charts.js` 已包含 `updateQualityEvents()` 与 `/api/data-quality/events?limit=8`。
+- 容器内 `python -m compileall app scripts tests`：通过。
+- 容器内 `python -m pytest -q`：3 passed。
+- `docker compose config --quiet`：通过。
+- CLI `data-quality-events --limit 2`：正常输出事件。
+
+进度更新：
+
+| 任务 | 状态 | 说明 |
+|---|---|---|
+| Dashboard 展示 data quality events 列表 | ✅ 已完成 | 已显示最近数据质量事件，便于发现 Binance / Polymarket / CLOB 采集异常 |

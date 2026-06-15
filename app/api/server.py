@@ -12,7 +12,7 @@ from app.features.build_feature_bar import build_and_store
 from app.inference.predictor import predict_latest
 from app.models.registry import clean_legacy_model_registry_versions, model_performance, sync_model_registry_from_artifacts
 from app.services.realtime import realtime_loop, refresh_and_predict
-from app.services.status import data_status, prediction_status, system_status, table_counts, training_status, worker_status
+from app.services.status import data_quality_events, data_status, prediction_status, system_status, table_counts, training_status, worker_status
 from app.storage.db import fetch_all, fetch_one
 from app.storage.migrations import init_db
 from app.training.train import train_direction_model, train_return_model
@@ -61,6 +61,11 @@ def workers_status_endpoint():
 @app.get('/api/data/status')
 def data_status_endpoint(asset: str | None = None, interval: str | None = None):
     return data_status(asset, interval)
+
+
+@app.get('/api/data-quality/events')
+def data_quality_events_endpoint(limit: int = 20, severity: str | None = None):
+    return data_quality_events(limit=limit, severity=severity)
 
 
 @app.get('/api/training/status')

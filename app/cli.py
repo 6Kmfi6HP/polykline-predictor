@@ -12,7 +12,7 @@ from app.features.build_feature_bar import build_and_store
 from app.inference.predictor import predict_latest
 from app.models.registry import clean_legacy_model_registry_versions, sync_model_registry_from_artifacts
 from app.services.realtime import refresh_and_predict
-from app.services.status import data_status, system_status, table_counts, training_status, worker_status
+from app.services.status import data_quality_events, data_status, system_status, table_counts, training_status, worker_status
 from app.storage.migrations import init_db
 from app.training.train import train_direction_model, train_return_model
 
@@ -93,6 +93,10 @@ def main() -> None:
     x.add_argument('--asset')
     x.add_argument('--interval')
 
+    x = sub.add_parser('data-quality-events')
+    x.add_argument('--limit', type=int, default=20)
+    x.add_argument('--severity')
+
     x = sub.add_parser('training-status')
     x.add_argument('--asset')
     x.add_argument('--interval')
@@ -156,6 +160,8 @@ def main() -> None:
             _print(run_once()) if a.once else loop()
     elif a.cmd == 'data-status':
         _print(data_status(a.asset, a.interval))
+    elif a.cmd == 'data-quality-events':
+        _print(data_quality_events(limit=a.limit, severity=a.severity))
     elif a.cmd == 'training-status':
         _print(training_status(a.asset, a.interval))
 
