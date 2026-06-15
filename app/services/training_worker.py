@@ -16,7 +16,7 @@ from app.storage.migrations import init_db
 from app.training.feature_set_candidates import select_gate_candidate_feature_set
 from app.training.feature_set_recommendations import recommend_feature_sets
 from app.training.train import train_direction_model, train_return_model
-from app.training.walk_forward import walk_forward_validate
+from app.training.walk_forward import walk_forward_feature_set_ablation, walk_forward_validate
 
 WORKER_NAME = 'trainer'
 LOCK_NAME = 'training-worker'
@@ -130,6 +130,14 @@ def _train_asset_interval(asset: str, interval: str, force: bool = False, parent
                 result['errors'].append(msg)
                 record_quality_event('training_worker', msg, asset=asset, interval=interval)
 
+    try:
+        result['ablation'] = _maybe_run_feature_set_ablation(asset, interval, rows=rows, parent_summary=parent_summary)
+    except Exception as exc:
+        msg = f'ablation: {type(exc).__name__}: {exc}'
+        record_quality_event('training_worker', msg, asset=asset, interval=interval)
+        _heartbeat_training(asset, interval, 'ablation_error', parent_summary, rows=rows, error=msg)
+        result['ablation'] = {'enabled': bool(getattr(settings, 'ablation_enabled', False)), 'status': 'error', 'error': msg}
+
     status = 'ok' if result['models_trained'] and not result['errors'] else ('partial' if result['models_trained'] else ('error' if result['errors'] else 'skipped'))
     _insert_training_run(asset, interval, _training_run_feature_set(result, settings.train_feature_set), status, started, int(time.time()), rows, int(result['models_trained']), '; '.join(result['errors'] or result['skipped']))
     _heartbeat_training(asset, interval, f'asset_interval_{status}', parent_summary, rows=rows, models_trained=result['models_trained'])
@@ -236,6 +244,182 @@ def _default_training_feature_set_candidate(asset: str, interval: str, target: s
         'reason': reason,
         'selection': None,
     }
+
+
+def _maybe_run_feature_set_ablation(
+    asset: str,
+    interval: str,
+    *,
+    rows: int | None = None,
+    parent_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    settings = get_settings()
+    enabled = bool(getattr(settings, 'ablation_enabled', False))
+    if not enabled:
+        _heartbeat_training(asset, interval, 'ablation_skipped', parent_summary, rows=rows, reason='disabled')
+        return {'enabled': False, 'status': 'skipped', 'reason': 'disabled'}
+
+    targets = _ablation_targets(settings)
+    feature_sets = list(getattr(settings, 'ablation_feature_sets', []) or [])
+    baseline_feature_set = str(getattr(settings, 'ablation_baseline_feature_set', 'kline_ta') or 'kline_ta')
+    result: dict[str, Any] = {
+        'enabled': True,
+        'status': 'skipped',
+        'feature_sets': feature_sets,
+        'baseline_feature_set': baseline_feature_set,
+        'targets': targets,
+        'runs': [],
+        'skipped': [],
+        'errors': [],
+    }
+    if not targets:
+        result['reason'] = 'no_targets'
+        _heartbeat_training(asset, interval, 'ablation_skipped', parent_summary, rows=rows, reason='no_targets')
+        return result
+    if not feature_sets:
+        result['reason'] = 'no_feature_sets'
+        _heartbeat_training(asset, interval, 'ablation_skipped', parent_summary, rows=rows, reason='no_feature_sets')
+        return result
+
+    now = int(time.time())
+    interval_seconds = max(0, int(getattr(settings, 'ablation_interval_seconds', 86400)))
+    for target in targets:
+        due = _ablation_due(asset, interval, target, interval_seconds, now)
+        if not due['due']:
+            skipped = {'target': target, 'reason': 'interval_not_elapsed', **due}
+            result['skipped'].append(skipped)
+            _heartbeat_training(asset, interval, 'ablation_skipped', parent_summary, rows=rows, **skipped)
+            continue
+        _heartbeat_training(
+            asset,
+            interval,
+            'ablation',
+            parent_summary,
+            rows=rows,
+            target=target,
+            feature_sets=feature_sets,
+            baseline_feature_set=baseline_feature_set,
+        )
+        try:
+            run = walk_forward_feature_set_ablation(
+                asset,
+                interval,
+                target,
+                feature_sets=feature_sets,
+                baseline_feature_set=baseline_feature_set,
+                train_size=settings.walk_forward_train_size,
+                test_size=settings.walk_forward_test_size,
+                step_size=settings.walk_forward_step_size,
+                gap_bars=settings.walk_forward_gap_bars,
+                max_train_size=settings.walk_forward_max_train_size,
+                expanding=settings.walk_forward_expanding,
+                persist=True,
+            )
+        except Exception as exc:
+            msg = f'{target}: ablation: {type(exc).__name__}: {exc}'
+            run_id = _insert_ablation_error_run(asset, interval, target, settings, msg, now)
+            result['errors'].append({'target': target, 'error': msg, 'run_id': run_id})
+            record_quality_event('training_worker', msg, asset=asset, interval=interval)
+            _heartbeat_training(asset, interval, 'ablation_error', parent_summary, rows=rows, target=target, error=msg, run_id=run_id)
+            continue
+        status = _ablation_result_status(run)
+        run_ids = [row.get('run_id') for row in run.get('runs', []) if isinstance(row, dict) and row.get('run_id')]
+        item = {
+            'target': target,
+            'status': status,
+            'run_ids': run_ids,
+            'comparison_status': (run.get('comparison') or {}).get('status'),
+            'best_by_metric': run.get('best_by_metric') or {},
+        }
+        result['runs'].append(item)
+        _heartbeat_training(asset, interval, 'ablation_done', parent_summary, rows=rows, target=target, status=status, run_ids=run_ids)
+
+    if result['errors']:
+        result['status'] = 'partial' if result['runs'] else 'error'
+    elif result['runs']:
+        result['status'] = 'ok' if all(row.get('status') == 'ok' for row in result['runs']) else 'partial'
+    elif result['skipped']:
+        result['status'] = 'skipped'
+        result['reason'] = 'interval_not_elapsed'
+    return result
+
+
+def _ablation_targets(settings: Any) -> list[str]:
+    configured = list(getattr(settings, 'ablation_targets', []) or [])
+    if configured:
+        return list(dict.fromkeys(configured))
+    targets = []
+    for kind in getattr(settings, 'train_kinds', []):
+        if kind not in ('direction', 'return'):
+            continue
+        for horizon in getattr(settings, 'train_horizons', []):
+            targets.append(f'future_{kind}_{int(horizon)}')
+    return list(dict.fromkeys(targets))
+
+
+def _ablation_due(asset: str, interval: str, target: str, interval_seconds: int, now: int) -> dict[str, Any]:
+    last_started_at = _latest_ablation_started_at(asset, interval, target)
+    if last_started_at is None or interval_seconds <= 0:
+        return {'due': True, 'last_started_at': last_started_at, 'next_due_at': None}
+    next_due_at = int(last_started_at) + int(interval_seconds)
+    return {'due': now >= next_due_at, 'last_started_at': int(last_started_at), 'next_due_at': next_due_at}
+
+
+def _latest_ablation_started_at(asset: str, interval: str, target: str) -> int | None:
+    row = fetch_one(
+        '''SELECT MAX(started_at) AS started_at FROM walk_forward_runs
+           WHERE asset=? AND interval=? AND target=? AND model_version LIKE ?''',
+        (asset.upper(), interval, target, 'ablation:%'),
+    )
+    if not row or row.get('started_at') is None:
+        return None
+    return int(row['started_at'])
+
+
+def _insert_ablation_error_run(asset: str, interval: str, target: str, settings: Any, error: str, started_at: int) -> int | None:
+    feature_set = str(getattr(settings, 'ablation_baseline_feature_set', 'kline_ta') or 'kline_ta')
+    try:
+        with connect() as conn:
+            cur = conn.execute('''INSERT INTO walk_forward_runs
+                (asset, interval, target, feature_set, model_version, train_size, test_size, step_size,
+                 gap_bars, fold_count, summary_metrics_json, fold_metrics_json, baseline_metrics_json,
+                 status, error, started_at, finished_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                (
+                    asset.upper(),
+                    interval,
+                    target,
+                    feature_set,
+                    'ablation:error',
+                    int(getattr(settings, 'walk_forward_train_size', 0) or 0),
+                    int(getattr(settings, 'walk_forward_test_size', 0) or 0),
+                    int(getattr(settings, 'walk_forward_step_size', 0) or 0),
+                    int(getattr(settings, 'walk_forward_gap_bars', 0) or 0),
+                    0,
+                    None,
+                    None,
+                    None,
+                    'error',
+                    error,
+                    int(started_at),
+                    int(time.time()),
+                ))
+            conn.commit()
+            return int(cur.lastrowid)
+    except Exception as exc:
+        record_quality_event('training_worker', f'{target}: ablation_error_persist: {type(exc).__name__}: {exc}', asset=asset, interval=interval)
+        return None
+
+
+def _ablation_result_status(run: dict[str, Any]) -> str:
+    rows = [row for row in (run.get('runs') or []) if isinstance(row, dict)]
+    if not rows:
+        return 'error'
+    if all(row.get('status') == 'ok' for row in rows) and (run.get('comparison') or {}).get('status') == 'ok':
+        return 'ok'
+    if any(row.get('status') == 'ok' for row in rows):
+        return 'partial'
+    return 'error'
 
 
 def _heartbeat_training(asset: str, interval: str, phase: str, summary: dict[str, Any] | None = None, **extra: Any) -> None:

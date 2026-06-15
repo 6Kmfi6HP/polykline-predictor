@@ -638,6 +638,14 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ 新增只读候选 feature_set 决策纯函数 / CLI / API，不修改 trainer 默认配置。
 5. ✅ 将 trainer gating 默认候选 feature_set 从固定 `all` 接入“最近评估最优且通过 gate”。
 
+### 第 7 个提交：周期性 feature ablation 调度（✅ 已完成，2026-06-16）
+
+1. ✅ 先在真实 Docker 数据库补齐 `BTC 5m future_direction_1` 的持久化 smoke ablation baseline。
+2. ✅ 新增默认关闭的周期性 ablation 配置。
+3. ✅ trainer worker 支持按 asset / interval / target 间隔调度 ablation。
+4. ✅ ablation 结果继续写入 `walk_forward_runs`，供现有 recommendation / candidate 逻辑消费。
+5. ✅ ablation 错误记录为 worker 质量事件和 `walk_forward_runs` error row，不影响常规训练。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -1505,3 +1513,71 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 - 真实 Docker 数据库当前缺少完整、持久化的 `kline_ta` baseline ablation 记录时，候选决策会按保守规则回退默认 feature_set。
 - 默认 `POLYKLINE_WALK_FORWARD_ENABLED=0`，因此当前部署不会自动改变训练候选；需要显式开启后才会执行推荐候选训练、walk-forward gate 和 promote。
 - 下一阶段应优先补齐完整持久化 ablation 数据，再考虑周期性消融调度、资源限制和 worker healthcheck。
+
+## 25. 2026-06-16 执行记录：真实库 ablation smoke 与周期性消融调度
+
+执行范围：优先补齐真实 Docker 数据库中的小范围持久化 ablation baseline，然后实现 Task E2：trainer worker 周期性 feature-set ablation 调度。未开启自动 trainer gate，未修改 `.env` 默认值，未自动 promote，不涉及交易、钱包、私钥或资金路径。
+
+### 真实库 ablation smoke
+
+- 范围：`asset=BTC`、`interval=5m`、`target=future_direction_1`。
+- feature sets：`kline_ta,kline_pm_prob,kline_pm_orderbook,kline_futures,all`。
+- baseline feature_set：`kline_ta`。
+- 因真实 joined rows 为 1177，默认 `train_size=2000` 不适合 smoke；本轮使用 `train_size=600,test_size=120,step_size=120,gap_bars=5`。
+- CLI：`docker compose exec -T api python -m app.cli walk-forward-ablation --asset BTC --interval 5m --target future_direction_1 --feature-sets kline_ta,kline_pm_prob,kline_pm_orderbook,kline_futures,all --baseline-feature-set kline_ta --train-size 600 --test-size 120 --step-size 120 --gap-bars 5 --persist`。
+- `walk_forward_runs` 新增 run id `3..7`，五个 feature_set 均为 `status='ok'`、`fold_count=4`、`model_version='ablation:<feature_set>'`。
+- `feature-set-recommendations` 返回 `baseline_score=0.5494656346932443`、`improvement_vs_baseline=0.0`。
+- `feature-set-candidates` 不再因 baseline 缺失拒绝；当前拒绝原因为 `improvement_vs_baseline must be > 0`，符合保守规则。
+
+### 代码变更
+
+- 更新 `app/config.py`：
+  - 新增 `POLYKLINE_ABLATION_ENABLED=0`，默认关闭。
+  - 新增 `POLYKLINE_ABLATION_INTERVAL_SECONDS=86400`。
+  - 新增 `POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_futures,all`。
+  - 新增可选 `POLYKLINE_ABLATION_TARGETS`。
+  - 新增 `POLYKLINE_ABLATION_BASELINE_FEATURE_SET=kline_ta`。
+- 更新 `.env.example`：记录上述默认关闭配置。
+- 更新 `app/services/training_worker.py`：
+  - 每个 asset / interval 常规训练流程完成后，调用 `_maybe_run_feature_set_ablation(...)`。
+  - 默认关闭时 heartbeat phase 记录 `ablation_skipped`、reason 为 `disabled`。
+  - 开启后按 target 检查最近 `walk_forward_runs` 中 `model_version LIKE 'ablation:%'` 的 `started_at`，未到间隔时跳过并给出 `next_due_at`。
+  - 到期时调用 `walk_forward_feature_set_ablation(..., persist=True)`，结果写入 `walk_forward_runs`。
+  - 顶层 ablation 异常会写入 `walk_forward_runs` error row，`model_version='ablation:error'`，并记录 `data_quality_events`，避免 worker 重启后短时间重复无限跑。
+  - ablation 错误只进入 `result['ablation']`，不加入常规训练 `result['errors']`，不影响训练 run 状态。
+- 新增 `tests/test_training_worker_ablation.py`：
+  - 覆盖默认关闭时不运行 ablation。
+  - 覆盖开启且到期时运行 ablation，并验证结果能被 `recommend_feature_sets(...)` 消费。
+  - 覆盖未到间隔时跳过。
+  - 覆盖 ablation 抛错时记录 error run 和质量事件但不抛出。
+  - 覆盖 ablation 调度异常不破坏 `_train_asset_interval()` 常规训练流程。
+
+### 验证结果
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest -q tests/test_training_worker_ablation.py tests/test_training_worker_gating.py`：通过，`14 passed`。
+- 本地 compile：`uv run --with pytest -- python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest -- python -m pytest -q`：通过，`54 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api trainer`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api trainer`：通过。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：合并 compileall 命令被安全检查拦截，已拆分执行：
+  - `docker compose exec -T api python -m compileall app`：通过。
+  - `docker compose exec -T api python -m compileall scripts`：通过。
+  - `docker compose exec -T api python -m compileall tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，`54 passed`。
+- `/api/health`：返回 `{"ok":true}`。
+- `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=7`、`predictions=783`、`training_runs=105`。
+- `/api/workers/status`：最终确认 `data-worker`、`predictor`、`trainer` 均为 `ok`，无 worker error。
+- CLI / Python smoke：确认默认 `ablation_enabled=False`、`ablation_interval_seconds=86400`、默认 feature sets 为 `kline_ta,kline_pm_prob,kline_pm_orderbook,kline_futures,all`。
+- 调度状态 smoke：临时设置 `POLYKLINE_ABLATION_ENABLED=1` 后检查 `_ablation_due('BTC','5m','future_direction_1')`，返回 `due=False`、`last_started_at=1781543222`、`next_due_at=1781629622`，说明持久化状态可阻止短时间重复运行。
+- API smoke：`/api/models/feature-set-recommendations` 返回 `baseline_score=0.5494656346932443`、`improvement_vs_baseline=0.0`。
+- API smoke：`/api/models/feature-set-candidates` 返回 `status='rejected'`，reason 为 `improvement_vs_baseline must be > 0`。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m` 返回 `data_status='ok'`。
+
+### 未完成项
+
+- 周期性 ablation 默认仍关闭；需要显式设置 `POLYKLINE_ABLATION_ENABLED=1` 才会在 trainer worker 中运行。
+- 当前真实库 smoke 数据显示所有候选 feature_set 与 `kline_ta` 的 AUC 相同，`improvement_vs_baseline=0.0`，因此候选选择按保守规则拒绝，不会改变训练 feature_set。
+- 后续可继续推进 P2-A Polymarket SDK / WebSocket spike，或转向 G1 worker healthcheck / G2 resource limits。

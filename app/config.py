@@ -135,6 +135,17 @@ class Settings:
     walk_forward_max_train_size: int | None = _optional_int_env('POLYKLINE_WALK_FORWARD_MAX_TRAIN_SIZE')
     walk_forward_expanding: bool = _bool_env('POLYKLINE_WALK_FORWARD_EXPANDING', '0')
 
+    # Optional periodic feature-set ablation. Results are persisted to
+    # walk_forward_runs for the existing recommendation/candidate logic.
+    ablation_enabled: bool = _bool_env('POLYKLINE_ABLATION_ENABLED', '0')
+    ablation_interval_seconds: int = _int_env('POLYKLINE_ABLATION_INTERVAL_SECONDS', '86400')
+    ablation_feature_sets: list[str] = field(default_factory=lambda: _csv_text_env(
+        'POLYKLINE_ABLATION_FEATURE_SETS',
+        'kline_ta,kline_pm_prob,kline_pm_orderbook,kline_futures,all',
+    ))
+    ablation_targets: list[str] = field(default_factory=lambda: _csv_text_env('POLYKLINE_ABLATION_TARGETS', ''))
+    ablation_baseline_feature_set: str = os.getenv('POLYKLINE_ABLATION_BASELINE_FEATURE_SET', 'kline_ta')
+
     # Prediction worker
     predictor_enabled: bool = _bool_env('POLYKLINE_PREDICTOR_ENABLED', '1')
     predict_refresh_seconds: int = _int_env('POLYKLINE_PREDICT_REFRESH_SECONDS', '60')
