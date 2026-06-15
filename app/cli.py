@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from typing import Any
 
 from app.collectors.binance_klines import BinanceKlinesCollector
@@ -12,7 +13,7 @@ from app.features.build_feature_bar import build_and_store
 from app.inference.predictor import predict_latest
 from app.models.registry import clean_legacy_model_registry_versions, sync_model_registry_from_artifacts
 from app.services.realtime import refresh_and_predict
-from app.services.status import data_quality_events, data_status, system_status, table_counts, training_status, worker_status
+from app.services.status import data_quality_events, data_status, system_status, table_counts, training_status, worker_health, worker_status
 from app.storage.migrations import init_db
 from app.training.feature_set_candidates import resolve_feature_set_candidates
 from app.training.feature_set_recommendations import recommend_feature_sets
@@ -33,6 +34,10 @@ def main() -> None:
     sub.add_parser('workers')
     sub.add_parser('sync-models')
     sub.add_parser('clean-model-registry')
+
+    x = sub.add_parser('worker-health')
+    x.add_argument('--name', choices=['data-worker', 'trainer', 'predictor'])
+    x.add_argument('--quiet', action='store_true')
 
     x = sub.add_parser('collect-klines')
     x.add_argument('--asset', required=True)
@@ -164,6 +169,12 @@ def main() -> None:
         _print(system_status())
     elif a.cmd == 'workers':
         _print(worker_status())
+    elif a.cmd == 'worker-health':
+        result = worker_health(a.name)
+        if not a.quiet:
+            _print(result)
+        if not result.get('ok'):
+            sys.exit(1)
     elif a.cmd == 'sync-models':
         _print({'synced': sync_model_registry_from_artifacts(), 'legacy_deleted': clean_legacy_model_registry_versions()})
     elif a.cmd == 'clean-model-registry':

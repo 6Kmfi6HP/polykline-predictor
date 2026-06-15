@@ -28,6 +28,12 @@ services:
     <<: *polykline-common
     container_name: polykline-data-worker
     command: python -m app.services.data_worker
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.cli", "worker-health", "--name", "data-worker", "--quiet"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
     depends_on:
       api:
         condition: service_started
@@ -36,6 +42,12 @@ services:
     <<: *polykline-common
     container_name: polykline-trainer
     command: python -m app.services.training_worker
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.cli", "worker-health", "--name", "trainer", "--quiet"]
+      interval: 60s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
     depends_on:
       data-worker:
         condition: service_started
@@ -44,6 +56,12 @@ services:
     <<: *polykline-common
     container_name: polykline-predictor-worker
     command: python -m app.services.prediction_worker
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.cli", "worker-health", "--name", "predictor", "--quiet"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
     depends_on:
       data-worker:
         condition: service_started

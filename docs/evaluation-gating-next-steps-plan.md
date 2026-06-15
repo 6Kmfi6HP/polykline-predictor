@@ -663,6 +663,14 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ 明确 WebSocket / REST source timestamp 与 no-leakage 规则。
 5. ✅ 明确后续实现顺序：先纯聚合模块和 synthetic tests，再离线 CLI，最后才考虑默认关闭的 WebSocket ingestion prototype。
 
+### 第 10 个提交：worker healthcheck（✅ 已完成，2026-06-16）
+
+1. ✅ `/api/workers/status` 增加 `health_status`、`is_stale`、`stale_after_seconds`。
+2. ✅ 新增 `/api/workers/health` 和 `python -m app.cli worker-health`。
+3. ✅ data-worker / trainer / predictor Docker healthcheck 改为读取 worker heartbeat。
+4. ✅ Dashboard worker 行显示 stale / degraded / error / missing 状态。
+5. ✅ partial worker 状态只标记为 degraded，不让外部 API 临时失败直接造成容器 unhealthy。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -1684,3 +1692,46 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 ### 下一步
 
 进入 P2-B / G1 worker healthcheck，或先实现 CLOB 聚合的纯函数模块和 synthetic tests。建议优先 G1，因为它改善长期 Docker 运行可观测性，风险低于新增数据表和 WebSocket ingestion。
+
+## 28. 2026-06-16 执行记录：worker healthcheck
+
+执行范围：完成 P2-B / Task G1。只增强 worker heartbeat 健康状态、CLI/API healthcheck、Docker worker healthcheck 和 Dashboard 显示；不修改训练、预测、采集业务逻辑，不引入交易执行能力。
+
+### 完成内容
+
+- 更新 `app/services/status.py`：
+  - `worker_status()` 增加 `name`、`health_status`、`is_stale`、`stale_after_seconds`。
+  - 新增 `worker_health(name=None)`，用于 API、CLI 和 Docker healthcheck。
+  - health 状态包含 `ok`、`degraded`、`disabled`、`stale`、`error`、`missing`。
+  - stale 阈值按 worker 类型计算：data / predictor 使用各自 refresh interval，trainer 使用 training interval，并叠加 heartbeat grace。
+  - `partial`、`starting`、`locked`、`recovered` 归类为 `degraded`，不直接判定容器 unhealthy。
+- 更新 `app/config.py` 与 `.env.example`：新增 `POLYKLINE_WORKER_HEARTBEAT_STALE_GRACE_SECONDS=180`。
+- 更新 `app/api/server.py`：新增 `GET /api/workers/health`。
+- 更新 `app/cli.py`：新增 `python -m app.cli worker-health [--name data-worker|trainer|predictor] [--quiet]`；health 失败时退出码为 1。
+- 更新 `docker-compose.yml`：为 `data-worker`、`trainer`、`predictor` 添加 Docker healthcheck，均读取对应 worker heartbeat。
+- 更新 `dashboard/charts.js`：worker 行显示 `health_status / status / age_seconds`；stale / error / missing 为 down，degraded / disabled 为 neutral；系统摘要会标出异常 worker。
+- 新增 `tests/test_worker_health.py`：覆盖 stale 阈值、trainer 长 interval、partial degraded-but-healthy、missing / stale / error 失败。
+
+### 验证结果
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest tests/test_worker_health.py -q`：通过，`3 passed`。
+- 本地 compile：`uv run --with pytest -- python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest -- python -m pytest -q`：通过，`57 passed`。
+- CLI smoke：`uv run --with pytest -- python -m app.cli worker-health`：通过；真实库中 `data-worker` 为 `degraded` / healthy，`trainer` 和 `predictor` 为 `ok` / healthy。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：已 rebuild 受影响服务 `api,data-worker,trainer,predictor`。
+- Docker：已 recreate `api,data-worker,trainer,predictor`。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过。
+- Docker：容器内 `compileall app`、`scripts`、`tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过。
+- `/api/health`：通过。
+- `/api/system/status`：通过，workers 内可见 `health_status` 与 stale 信息。
+- `/api/workers/status`：通过。
+- `/api/workers/health`：通过。
+- `docker compose ps`：四个服务可显示更明确的 health 状态。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m` 返回 `data_status='ok'`。
+
+### 下一步
+
+继续 P2-B / G2 资源限制，或先观察 worker healthcheck 在长周期 trainer sleep 下是否保持 healthy。建议下一小步为 G2：在 `docker-compose.yml` / `.env.example` 中加入 trainer/data/predictor 资源限制，并复核训练期间 API 响应。

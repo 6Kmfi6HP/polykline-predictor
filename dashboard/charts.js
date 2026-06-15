@@ -177,11 +177,13 @@ async function updateQualityEvents() {
 function workerFreshness(w) {
   if (!w || w.age_seconds === null || w.age_seconds === undefined) return { pct: 0, label: '无心跳', cls: 'down' };
   const age = Number(w.age_seconds);
-  const pctVal = Math.max(0, Math.min(1, 1 - age / 600));
+  const staleAfter = Number(w.stale_after_seconds || 600);
+  const pctVal = Math.max(0, Math.min(1, 1 - age / Math.max(1, staleAfter)));
+  const health = w.health_status || (w.is_stale ? 'stale' : w.status || '-');
   let cls = 'up';
-  if (w.status === 'error' || age > 900) cls = 'down';
-  else if (w.status === 'partial' || w.status === 'starting' || w.status === 'training' || age > 300) cls = 'neutral';
-  const label = `${w.status || '-'} / ${age}s`;
+  if (health === 'stale' || health === 'error' || health === 'missing') cls = 'down';
+  else if (health === 'degraded' || health === 'disabled') cls = 'neutral';
+  const label = `${health} / ${w.status || '-'} / ${age}s`;
   return { pct: pctVal, label, cls };
 }
 
@@ -208,9 +210,13 @@ function buildSystemStatusText(system) {
   const dataOk = Boolean(system.data_available);
   const modelsOk = Boolean(system.models_available);
   const predOk = predictionCount > 0 && (predAge === null || predAge === undefined || Number(predAge) < 600);
-  const health = dataOk && modelsOk && predOk;
+  const workers = Object.values(system.workers || {});
+  const workersOk = workers.every((w) => !['stale', 'error', 'missing'].includes(w.health_status));
+  const health = dataOk && modelsOk && predOk && workersOk;
   const cls = health ? 'status good' : 'status warn';
-  const msg = `数据行 ${featureCount}，模型记录 ${modelCount}，预测记录 ${predictionCount}，最新预测延迟 ${predAge ?? '-'} 秒。`;
+  const staleWorkers = workers.filter((w) => ['stale', 'error', 'missing'].includes(w.health_status)).map((w) => `${w.name || 'worker'}:${w.health_status}`);
+  const workerMsg = staleWorkers.length ? `，异常 worker ${staleWorkers.join(', ')}` : '';
+  const msg = `数据行 ${featureCount}，模型记录 ${modelCount}，预测记录 ${predictionCount}，最新预测延迟 ${predAge ?? '-'} 秒${workerMsg}。`;
   return { cls, msg: health ? `后台闭环正常：${msg}` : `后台闭环需要观察：${msg}` };
 }
 

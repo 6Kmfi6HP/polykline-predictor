@@ -99,6 +99,7 @@ class Settings:
     training_enabled: bool = _bool_env('POLYKLINE_TRAINING_ENABLED', '1')
     training_interval_seconds: int = _int_env('POLYKLINE_TRAINING_INTERVAL_SECONDS', '3600')
     training_start_delay_seconds: int = _int_env('POLYKLINE_TRAINING_START_DELAY_SECONDS', '120')
+    worker_heartbeat_stale_grace_seconds: int = _int_env('POLYKLINE_WORKER_HEARTBEAT_STALE_GRACE_SECONDS', '180')
     min_train_rows: int = _int_env('POLYKLINE_MIN_TRAIN_ROWS', '500')
     retrain_min_new_rows: int = _int_env('POLYKLINE_RETRAIN_MIN_NEW_ROWS', '100')
     train_assets: list[str] = field(default_factory=lambda: _csv_env('POLYKLINE_TRAIN_ASSETS', os.getenv('POLYKLINE_ASSETS', 'BTC,ETH,SOL,XRP')))

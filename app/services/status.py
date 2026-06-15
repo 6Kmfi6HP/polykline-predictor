@@ -22,6 +22,10 @@ COUNT_TABLES = [
     'data_quality_events',
 ]
 
+WORKER_NAMES = ('data-worker', 'trainer', 'predictor')
+UNHEALTHY_STATUSES = {'error'}
+DEGRADED_STATUSES = {'partial', 'locked', 'starting', 'recovered'}
+
 
 def table_counts() -> dict[str, int]:
     out: dict[str, int] = {}
@@ -73,14 +77,82 @@ def worker_status() -> dict[str, Any]:
         except Exception:
             details = {}
         last_seen = int(row.get('last_seen') or 0)
-        out[row['name']] = {
-            'status': row.get('status'),
+        name = row['name']
+        status = row.get('status')
+        stale_after = _worker_stale_after_seconds(name, details)
+        age = now - last_seen if last_seen else None
+        health_status = _worker_health_status(status, age, stale_after)
+        out[name] = {
+            'name': name,
+            'status': status,
             'last_seen': last_seen,
-            'age_seconds': now - last_seen if last_seen else None,
+            'age_seconds': age,
+            'stale_after_seconds': stale_after,
+            'is_stale': health_status == 'stale',
+            'health_status': health_status,
             'details': details,
             'error': row.get('error'),
         }
     return out
+
+
+def worker_health(name: str | None = None) -> dict[str, Any]:
+    workers = worker_status()
+    names = (name,) if name else WORKER_NAMES
+    checks: dict[str, Any] = {}
+    for worker_name in names:
+        row = workers.get(worker_name)
+        if row is None:
+            checks[worker_name] = {
+                'name': worker_name,
+                'health_status': 'missing',
+                'healthy': False,
+                'reason': 'missing worker heartbeat',
+            }
+            continue
+        healthy = row.get('health_status') not in ('missing', 'stale', 'error')
+        checks[worker_name] = {
+            'name': worker_name,
+            'health_status': row.get('health_status'),
+            'healthy': healthy,
+            'status': row.get('status'),
+            'age_seconds': row.get('age_seconds'),
+            'stale_after_seconds': row.get('stale_after_seconds'),
+            'error': row.get('error'),
+        }
+    overall_ok = all(row['healthy'] for row in checks.values())
+    return {'ok': overall_ok, 'workers': checks}
+
+
+def _worker_health_status(status: str | None, age_seconds: int | None, stale_after_seconds: int) -> str:
+    if age_seconds is None:
+        return 'missing'
+    if age_seconds > stale_after_seconds:
+        return 'stale'
+    if status in UNHEALTHY_STATUSES:
+        return 'error'
+    if status in DEGRADED_STATUSES:
+        return 'degraded'
+    if status == 'disabled':
+        return 'disabled'
+    return 'ok'
+
+
+def _worker_stale_after_seconds(name: str, details: dict[str, Any]) -> int:
+    settings = get_settings()
+    grace = max(30, int(getattr(settings, 'worker_heartbeat_stale_grace_seconds', 180)))
+    next_sleep = details.get('next_sleep_seconds')
+    if isinstance(next_sleep, (int, float)):
+        return max(60, int(next_sleep) + grace)
+    if name == 'data-worker':
+        return max(60, int(settings.data_refresh_seconds) + grace)
+    if name == 'predictor':
+        return max(60, int(settings.predict_refresh_seconds) + grace)
+    if name == 'trainer':
+        delay = int(getattr(settings, 'training_start_delay_seconds', 0) or 0)
+        interval = int(getattr(settings, 'training_interval_seconds', 3600) or 3600)
+        return max(60, delay, interval) + grace
+    return max(300, grace * 2)
 
 
 def data_status(asset: str | None = None, interval: str | None = None) -> dict[str, Any]:
