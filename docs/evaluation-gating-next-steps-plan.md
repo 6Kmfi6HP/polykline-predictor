@@ -646,6 +646,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ ablation 结果继续写入 `walk_forward_runs`，供现有 recommendation / candidate 逻辑消费。
 5. ✅ ablation 错误记录为 worker 质量事件和 `walk_forward_runs` error row，不影响常规训练。
 
+### 第 8 个提交：Polymarket SDK / WebSocket spike（✅ 已完成，2026-06-16）
+
+1. ✅ 新增 `research/polymarket-sdk-websocket-spike.md`。
+2. ✅ 新增只读验证脚本 `scripts/inspect_polymarket_sdk.py`。
+3. ✅ 验证 unified `polymarket-client` 可在 Python 3.11 Docker image 中 dry-run 解析安装，但仍为 beta。
+4. ✅ 验证 public REST endpoints 继续覆盖 orderbook / midpoint / spread / price。
+5. ✅ 验证 public market WebSocket 可收到 `book` 和 `price_change` 消息。
+6. ✅ 明确结论：暂不替换生产 REST collector，下一步先做 CLOB 聚合特征设计。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -1581,3 +1590,54 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 - 周期性 ablation 默认仍关闭；需要显式设置 `POLYKLINE_ABLATION_ENABLED=1` 才会在 trainer worker 中运行。
 - 当前真实库 smoke 数据显示所有候选 feature_set 与 `kline_ta` 的 AUC 相同，`improvement_vs_baseline=0.0`，因此候选选择按保守规则拒绝，不会改变训练 feature_set。
 - 后续可继续推进 P2-A Polymarket SDK / WebSocket spike，或转向 G1 worker healthcheck / G2 resource limits。
+
+## 26. 2026-06-16 执行记录：Polymarket SDK / WebSocket spike
+
+执行范围：完成 P2-A / Task F1，只做外部资料复核、只读验证脚本和 spike 文档；不替换现有 REST collector，不修改生产 worker，不引入交易、钱包、私钥、下单或资金路径。
+
+### 完成内容
+
+- 新增 `research/polymarket-sdk-websocket-spike.md`：
+  - 复核官方 Trading / CLOB、Developer Tooling、Orderbook、WebSocket Market Channel、RTDS 文档。
+  - 记录 `Polymarket/py-sdk` 当前为 beta，包名 `polymarket-client`。
+  - 记录旧 `Polymarket/py-clob-client` 已于 2026-05-25 archived，且 README 明确提示迁移到 unified SDK。
+  - 对比当前项目 `polymarket_slots` 与 `polymarket_orderbook_snapshots` 字段，确认 REST endpoints 仍兼容当前 schema。
+  - 形成结论：暂不迁移生产 collector，保留 REST fallback；下一步先做 CLOB 聚合特征设计。
+- 新增 `scripts/inspect_polymarket_sdk.py`：
+  - 只读检查 package / module import 状态。
+  - 可选调用 public REST endpoints：`/time`、`/sampling-markets`、`/book`、`/midpoint`、`/spread`、`/price`。
+  - 可选短时间订阅 public market WebSocket，采样 `book` / `price_change` 等消息摘要。
+  - 默认不写数据库、不需要 auth、不读取 secrets。
+- 更新推荐执行顺序：新增第 8 个提交，并标记 Polymarket SDK / WebSocket spike 完成。
+
+### 验证摘要
+
+- 当前 Docker image package status：
+  - `polymarket-client`: not installed。
+  - `py-clob-client-v2`: `1.0.1` installed，`import py_clob_client_v2` ok。
+  - `py-clob-client`: not installed。
+- Unified SDK dry-run：`docker compose exec -T api python -m pip install --dry-run --pre polymarket-client` 通过；解析到 `polymarket_client-0.1.0b7`，未实际安装。
+- REST smoke：使用 live sampling token 调用只读脚本，`/book`、`/midpoint`、`/spread`、`/price`、`/sampling-markets`、`/time` 均返回 `200 OK`。
+- WebSocket smoke：使用同一 live sampling token，可收到 public market channel 消息；本地 smoke 收到 `book` snapshot 与 `price_change`，最终 Docker smoke 收到 `book` snapshot。
+- 发现：数据库内当前 `BTC 5m` token 可快速过期，token-scoped endpoint 可能返回 `404 No orderbook exists for the requested token id`；生产 collector 仍需 active / closed / slot_ts 过滤和短 TTL 逻辑。
+
+### 验证结果
+
+- 本地脚本 smoke：`uv run --with requests -- python scripts/inspect_polymarket_sdk.py --token-id <live_token> --network`：通过。
+- 本地 WebSocket smoke：`uv run --with requests -- python scripts/inspect_polymarket_sdk.py --token-id <live_token> --websocket-seconds 3 --timeout 5`：通过，收到 `book` 与 `price_change` 摘要。
+- 本地 compile：`uv run --with pytest -- python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest -- python -m pytest -q`：通过。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api`：通过。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过。
+- Docker：容器内 `python -m compileall app`、`scripts`、`tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过。
+- Docker：`docker compose exec -T api python scripts/inspect_polymarket_sdk.py --token-id <live_token> --network`：通过，REST public endpoints 返回 `200 OK`。
+- Docker：`docker compose exec -T api python scripts/inspect_polymarket_sdk.py --token-id <live_token> --websocket-seconds 3 --timeout 5`：通过，收到 public market `book` snapshot。
+- `/api/health`、`/api/system/status`、`/api/workers/status`：通过。
+
+### 下一步
+
+继续 F2：新增 `docs/clob-aggregation-design.md`，设计 5s / 15s / 60s midpoint change、spread mean/max、depth imbalance、quote update count、best bid/ask volatility，并明确 source timestamp 与 no-leakage 规则。
