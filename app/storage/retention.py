@@ -58,6 +58,13 @@ def cleanup_retention(
             cutoff=_cutoff_seconds(current, cfg.orderbook_days),
             dry_run=dry_run,
         )
+        result['tables']['polymarket_clob_aggregates'] = _cleanup_by_cutoff(
+            conn,
+            table='polymarket_clob_aggregates',
+            column='feature_cutoff_ms',
+            cutoff=_cutoff_ms(current, cfg.orderbook_days),
+            dry_run=dry_run,
+        )
         result['tables']['data_quality_events'] = _cleanup_quality_events(
             conn,
             cutoff=_cutoff_seconds(current, cfg.data_quality_days),

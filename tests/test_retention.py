@@ -27,6 +27,20 @@ def test_retention_cleanup_tables_dry_run_then_apply(tmp_path):
         {'source': 'newer', 'severity': 'warning', 'message': 'newer', 'ts': NEW_SECONDS},
         {'source': 'newest', 'severity': 'warning', 'message': 'newest', 'ts': NOW - 100},
     ], db_path=db)
+    insert_many('polymarket_clob_aggregates', [
+        {
+            'asset': 'BTC', 'interval': '5m', 'horizon_minutes': 5, 'slot_ts': OLD_SECONDS,
+            'token_id': 'old-agg', 'bar_open_time': OLD_SECONDS * 1000 - 300000,
+            'feature_cutoff_ms': OLD_SECONDS * 1000, 'windows_json': '{}', 'features_json': '{}',
+            'non_null_feature_count': 0, 'source_snapshot_count': 1,
+        },
+        {
+            'asset': 'BTC', 'interval': '5m', 'horizon_minutes': 5, 'slot_ts': NEW_SECONDS,
+            'token_id': 'new-agg', 'bar_open_time': NEW_SECONDS * 1000 - 300000,
+            'feature_cutoff_ms': NEW_SECONDS * 1000, 'windows_json': '{}', 'features_json': '{}',
+            'non_null_feature_count': 0, 'source_snapshot_count': 1,
+        },
+    ], db_path=db)
     cfg = RetentionConfig(prediction_days=30, orderbook_days=30, data_quality_days=30, data_quality_max_rows=2)
 
     dry = cleanup_retention(config=cfg, dry_run=True, now=NOW, db_path=db, model_dir=model_dir)
@@ -35,6 +49,7 @@ def test_retention_cleanup_tables_dry_run_then_apply(tmp_path):
     assert dry['tables']['predictions']['matched'] == 1
     assert dry['tables']['predictions']['deleted'] == 0
     assert dry['tables']['polymarket_orderbook_snapshots']['matched'] == 1
+    assert dry['tables']['polymarket_clob_aggregates']['matched'] == 1
     assert dry['tables']['data_quality_events']['matched'] == 1
     assert len(fetch_all('SELECT * FROM predictions', db_path=db)) == 3
 
@@ -42,6 +57,7 @@ def test_retention_cleanup_tables_dry_run_then_apply(tmp_path):
 
     assert applied['tables']['predictions']['deleted'] == 1
     assert applied['tables']['polymarket_orderbook_snapshots']['deleted'] == 1
+    assert applied['tables']['polymarket_clob_aggregates']['deleted'] == 1
     assert applied['tables']['data_quality_events']['deleted'] == 1
     predictions = fetch_all('SELECT asset, ts FROM predictions ORDER BY asset, ts', db_path=db)
     assert predictions == [
@@ -49,6 +65,7 @@ def test_retention_cleanup_tables_dry_run_then_apply(tmp_path):
         {'asset': 'ETH', 'ts': OLD_SECONDS * 1000},
     ]
     assert [r['token_id'] for r in fetch_all('SELECT token_id FROM polymarket_orderbook_snapshots', db_path=db)] == ['new']
+    assert [r['token_id'] for r in fetch_all('SELECT token_id FROM polymarket_clob_aggregates', db_path=db)] == ['new-agg']
     assert [r['source'] for r in fetch_all('SELECT source FROM data_quality_events ORDER BY ts', db_path=db)] == ['newer', 'newest']
 
 
