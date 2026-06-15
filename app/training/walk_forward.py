@@ -156,6 +156,7 @@ def walk_forward_feature_set_ablation(
                 'summary': run.get('summary') or {},
                 'baseline_metrics': run.get('baseline_metrics') or {},
                 'candidate_vs_baseline': run.get('candidate_vs_baseline') or {},
+                'fold_signature': _ablation_fold_signature(run.get('folds') or []),
             })
         except Exception as exc:
             runs.append({
@@ -246,6 +247,20 @@ def _summary_metric_means(summary: dict[str, Any]) -> dict[str, float]:
         if isinstance(stats, dict) and stats.get('mean') is not None:
             out[metric] = float(stats['mean'])
     return out
+
+
+def _ablation_fold_signature(folds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            'train_start_index': row.get('train_start_index'),
+            'train_end_index': row.get('train_end_index'),
+            'test_start_index': row.get('test_start_index'),
+            'test_end_index': row.get('test_end_index'),
+            'test_start_time': row.get('test_start_time'),
+            'test_end_time': row.get('test_end_time'),
+        }
+        for row in folds
+    ]
 
 
 def _walk_forward_validate(
