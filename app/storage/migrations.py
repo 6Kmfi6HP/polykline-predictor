@@ -26,6 +26,28 @@ def _ensure_runtime_columns(db_path: Path) -> None:
         cols = {row[1] for row in conn.execute('PRAGMA table_info(polymarket_orderbook_snapshots)').fetchall()}
         if 'horizon_minutes' not in cols:
             conn.execute('ALTER TABLE polymarket_orderbook_snapshots ADD COLUMN horizon_minutes INTEGER DEFAULT 5')
+        conn.execute('''CREATE TABLE IF NOT EXISTS polymarket_clob_aggregates (
+            id INTEGER PRIMARY KEY,
+            asset TEXT NOT NULL,
+            interval TEXT NOT NULL,
+            horizon_minutes INTEGER NOT NULL DEFAULT 5,
+            slot_ts INTEGER,
+            token_id TEXT NOT NULL,
+            bar_open_time INTEGER NOT NULL,
+            feature_cutoff_ms INTEGER NOT NULL,
+            windows_json TEXT NOT NULL,
+            features_json TEXT NOT NULL,
+            non_null_feature_count INTEGER NOT NULL,
+            source_snapshot_count INTEGER NOT NULL,
+            source_start_ts INTEGER,
+            source_end_ts INTEGER,
+            created_at INTEGER DEFAULT (strftime('%s','now')),
+            UNIQUE(asset, interval, horizon_minutes, token_id, feature_cutoff_ms)
+        )''')
+        conn.execute('''CREATE INDEX IF NOT EXISTS idx_pm_clob_aggregates_asset_interval_cutoff
+            ON polymarket_clob_aggregates(asset, interval, feature_cutoff_ms DESC)''')
+        conn.execute('''CREATE INDEX IF NOT EXISTS idx_pm_clob_aggregates_slot_token_cutoff
+            ON polymarket_clob_aggregates(asset, horizon_minutes, slot_ts, token_id, feature_cutoff_ms DESC)''')
         cols = {row[1] for row in conn.execute('PRAGMA table_info(predictions)').fetchall()}
         for name in ['latest_price', 'pred_price_1', 'pred_price_3', 'pred_price_5']:
             if name not in cols:
