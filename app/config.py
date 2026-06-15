@@ -107,6 +107,13 @@ class Settings:
     train_kinds: list[str] = field(default_factory=lambda: _csv_lower_env('POLYKLINE_TRAIN_KINDS', 'direction,return'))
     train_horizons: list[int] = field(default_factory=lambda: _csv_int_env('POLYKLINE_TRAIN_HORIZONS', '1,3,5'))
 
+    # LightGBM training quality/resource controls.
+    lightgbm_n_estimators: int = _int_env('POLYKLINE_LIGHTGBM_N_ESTIMATORS', '1000')
+    lightgbm_early_stopping_rounds: int = _int_env('POLYKLINE_LIGHTGBM_EARLY_STOPPING_ROUNDS', '50')
+    lightgbm_learning_rate: float = _float_env('POLYKLINE_LIGHTGBM_LEARNING_RATE', '0.03')
+    lightgbm_num_leaves: int = _int_env('POLYKLINE_LIGHTGBM_NUM_LEAVES', '31')
+    lightgbm_n_jobs: int = _int_env('POLYKLINE_LIGHTGBM_N_JOBS', '1')
+
     # Candidate model gating. Pure selection rules are implemented in
     # app.models.selection; workers will consume these settings in a later step.
     model_gate_enabled: bool = _bool_env('POLYKLINE_MODEL_GATE_ENABLED', '1')

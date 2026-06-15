@@ -623,11 +623,11 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 2. ✅ 增加 source timestamp / synthetic alignment tests。
 3. ✅ 补充文档说明 feature 可见性规则。
 
-### 第 5 个提交：LightGBM 训练增强
+### 第 5 个提交：LightGBM 训练增强（进行中，已完成 early stopping / 资源配置 / 训练审计 metrics，2026-06-15）
 
-1. early stopping。
-2. `n_jobs` 和训练预算配置。
-3. 保存 feature importance 和 validation curve。
+1. ✅ early stopping。
+2. ✅ `n_jobs` 和训练预算配置。
+3. ✅ 保存 feature importance 和 validation curve。
 4. Dashboard / API 展示 top metrics。
 
 ### 第 6 个提交：feature ablation
@@ -1136,3 +1136,55 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 - 第 5 个提交 “LightGBM 训练增强” 仍未开始。
 
 下一步建议：进入“第 5 个提交：LightGBM 训练增强”，优先实现 early stopping、LightGBM `n_jobs` 配置、artifact/registry 中记录 `best_iteration` 与 validation/test metrics。
+
+## 18. 2026-06-15 执行记录：第 5 个提交 LightGBM 训练增强第一步
+
+执行范围：进入“第 5 个提交：LightGBM 训练增强”的第一小步，改造训练路径以使用 validation set、early stopping、资源配置，并保存训练审计指标。没有修改预测主路径、交易、下单、钱包、资金相关功能。
+
+完成内容：
+
+- 更新 `app/config.py`：
+  - 新增 `POLYKLINE_LIGHTGBM_N_ESTIMATORS`。
+  - 新增 `POLYKLINE_LIGHTGBM_EARLY_STOPPING_ROUNDS`。
+  - 新增 `POLYKLINE_LIGHTGBM_LEARNING_RATE`。
+  - 新增 `POLYKLINE_LIGHTGBM_NUM_LEAVES`。
+  - 新增 `POLYKLINE_LIGHTGBM_N_JOBS`。
+- 更新 `.env.example`，补充上述 LightGBM 训练质量 / 资源控制配置。
+- 更新 `app/training/train.py`：
+  - LightGBM classifier / regressor 使用配置化 `n_estimators`、`learning_rate`、`num_leaves`、`n_jobs`。
+  - LightGBM 可用且 `early_stopping_rounds > 0` 时使用 validation split：`eval_set=[(Xv, yv)]`。
+  - direction 使用 `eval_metric='binary_logloss'`。
+  - return 使用 `eval_metric='rmse'`。
+  - sklearn fallback 保持兼容，并限制 fallback `max_iter` 不超过 250，避免意外拉高 CPU 成本。
+  - `metrics` 顶层继续保留原 test 指标，保持现有 API / dashboard 兼容。
+  - 新增 `train_metrics`、`validation_metrics`、`test_metrics`。
+  - 新增 `best_iteration`、`evals_result`。
+  - 新增 `feature_importance` 与 `top_feature_importance`，并写入 artifact 和 `model_registry.metrics_json`。
+- 新增 `tests/test_train_enhancements.py`：
+  - 使用 fake LightGBM classifier/regressor 验证 early stopping 参数、`eval_metric`、`n_jobs` 配置。
+  - 验证 result metrics 和 registry `metrics_json` 包含 `best_iteration`、`evals_result`、train/validation/test metrics、top feature importance。
+
+验证结果：
+
+- `.venv/bin/python -m pytest ...` 失败，原因是当前 `.venv` 未安装 pytest；改用 `uv run --with pytest -- ...`。
+- 窄测试：`uv run --with pytest -- python -m pytest -q tests/test_train_enhancements.py`：通过，`2 passed`。
+- 本地 compile/test：`uv run --with pytest -- python -m compileall app scripts tests && uv run --with pytest -- python -m pytest -q`：通过，`28 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api trainer`：通过；由于 Compose build dependency，也构建了 data-worker 镜像。
+- Docker：`docker compose up -d --no-deps --force-recreate api trainer`：通过，`api` 和 `trainer` 已重建 / 重启。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，`28 passed`。
+- `/api/health`：返回 `{"ok": true}`。
+- `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=451`、`predictions=616`、`training_runs=73`。
+- `/api/workers/status`：返回 `data-worker`、`predictor`、`trainer` 三个 worker heartbeat。
+- `docker compose ps`：四服务仍运行，`api` healthy；本轮重建 / 重启了 `api`、`trainer`，data-worker / predictor 继续运行。
+
+遗留风险：
+
+- 当前只把 top feature importance 写入 artifact 和 `model_registry.metrics_json`；还没有新增专门的 feature-importance API endpoint 或 dashboard 展示卡片。
+- 只有新训练出的模型 artifact 会包含 `best_iteration`、`evals_result`、`feature_importance`；旧 artifact 通过 sync 仍只能展示旧 metrics。
+- LightGBM early stopping 当前使用 validation split，但没有做 calibration；概率校准仍属于后续任务。
+
+下一步建议：继续第 5 个提交的小步收尾：在 API / dashboard 层展示 top feature importance，或者先新增一个 `/api/models/feature-importance` 查询接口，从 `metrics_json.top_feature_importance` 读取最近模型的重要特征。
