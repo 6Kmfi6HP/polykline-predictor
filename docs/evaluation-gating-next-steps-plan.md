@@ -699,6 +699,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 5. ✅ retention 调度异常只记录 `data_quality_events` 并返回 maintenance error，不破坏 data-worker flow。
 6. ✅ 新增 tests 覆盖 disabled、dry-run、interval skip、lock、异常记录和 data-worker integration。
 
+### 第 14 个提交：CLOB aggregation 纯函数模块（✅ 已完成，2026-06-16）
+
+1. ✅ 新增 `app/features/clob_aggregation.py`，实现无数据库副作用的 CLOB event aggregation。
+2. ✅ 支持默认 5s / 15s / 60s right-closed / left-open windows。
+3. ✅ 只使用 `source_ts_ms <= feature_cutoff_ms` 且 slot 未关闭的事件；`received_at_ms` 仅作为诊断字段，不参与 feature visibility。
+4. ✅ 输出 `pm_clob_agg_` 特征：midpoint change / return、spread mean/max/last、imbalance mean/last/slope、quote update count、best bid/ask volatility、depth sum、sample count、source lag、book hash changes。
+5. ✅ sparse windows 按设计输出 null；单样本 change / return / slope / volatility 输出 0.0。
+6. ✅ 新增 synthetic tests 覆盖 no-leakage cutoff、窗口边界、closed slot exclusion、received timestamp ignored、out-of-order + duplicate timestamps、sparse windows 和 derived imbalance。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -1892,4 +1901,54 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 ### 下一步
 
 P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：先基于 `docs/clob-aggregation-design.md` 新增无数据库副作用的聚合模块和 synthetic no-leakage tests，再考虑离线 CLI 与 feature-set registry。若后续启用 retention apply，必须同时显式设置 `POLYKLINE_RETENTION_ENABLED=1` 和 `POLYKLINE_RETENTION_APPLY=1`，并先确认 `active_models` 已有有效 champion row。
+
+## 32. 2026-06-16 执行记录：CLOB aggregation 纯函数模块
+
+执行范围：完成 `docs/clob-aggregation-design.md` 中的第一段代码落地：新增纯聚合模块和 synthetic tests。未新增数据库 schema，未接入 feature table，未修改 data-worker / trainer / predictor 业务路径，未新增 WebSocket ingestion，不涉及交易、钱包、私钥或资金路径。
+
+### 完成内容
+
+- 新增 `app/features/clob_aggregation.py`：
+  - 新增 `aggregate_clob_features(events, feature_cutoff_ms, windows_ms=None)`。
+  - 默认窗口为 5s / 15s / 60s。
+  - 窗口规则为 `(feature_cutoff_ms - window_ms, feature_cutoff_ms]`。
+  - 事件可见性只由 `source_ts_ms <= feature_cutoff_ms` 决定；`received_at_ms` 不参与可见性。
+  - `slot_ts * 1000 < feature_cutoff_ms` 的已关闭 market slot 事件会被排除。
+  - out-of-order events 按 `(source_ts_ms, input_order)` 排序；相同 source timestamp 保留输入顺序。
+  - 可从 `best_bid` / `best_ask` 派生 midpoint / spread。
+  - 可从 `bid_depth_5` / `ask_depth_5` 派生 imbalance。
+  - 输出 `pm_clob_agg_midpoint_change_{w}`、`pm_clob_agg_midpoint_return_{w}`、`pm_clob_agg_spread_mean_{w}`、`pm_clob_agg_spread_max_{w}`、`pm_clob_agg_spread_last_{w}`、`pm_clob_agg_imbalance_mean_{w}`、`pm_clob_agg_imbalance_last_{w}`、`pm_clob_agg_imbalance_slope_{w}`、`pm_clob_agg_quote_update_count_{w}`、`pm_clob_agg_best_bid_volatility_{w}`、`pm_clob_agg_best_ask_volatility_{w}`、`pm_clob_agg_depth_5_sum_last_{w}`、`pm_clob_agg_sample_count_{w}`、`pm_clob_agg_book_hash_changed_{w}` 和 `pm_clob_agg_source_lag_ms`。
+- 新增 `tests/test_clob_aggregation.py`：
+  - 覆盖 cutoff 后事件不改变 features。
+  - 覆盖 left-open / right-closed 窗口边界。
+  - 覆盖 closed slot 与 missing `source_ts_ms` exclusion。
+  - 覆盖 `received_at_ms` 晚于 cutoff 但 `source_ts_ms` 合规时仍可见。
+  - 覆盖 out-of-order events 与 duplicate timestamps 的确定性排序。
+  - 覆盖 sparse windows 输出 null，单样本 change / return / slope / volatility 输出 0.0。
+  - 覆盖 derived imbalance 和 missing depth handling。
+- 新文件规模：
+  - `app/features/clob_aggregation.py`：179 行。
+  - `tests/test_clob_aggregation.py`：116 行。
+- 更新推荐执行顺序：新增第 14 个提交，并标记 CLOB aggregation 纯函数模块完成。
+
+### 验证结果
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest -q tests/test_clob_aggregation.py`：通过，`7 passed`。
+- 本地 compile：`uv run --with pytest -- python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest -- python -m pytest -q`：通过。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api`：通过。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过。
+- `/api/health`：api recreate 初期曾出现一次 connection reset；服务启动完成后重试返回 `{"ok":true}`。
+- `/api/system/status` summary：`ok=True`；counts 中 `walk_forward_runs=7`、`model_registry=739`、`predictions=908`、`training_runs=121`、`data_quality_events=27`；最终 `/api/workers/health` 显示三类 worker 均 `ok`。
+- Docker：`docker compose ps`：`api`、`data-worker`、`predictor`、`trainer` 均为 `healthy`。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m` 返回 `data_status='ok'`。
+
+### 下一步
+
+继续 CLOB aggregation 的第二小步：新增离线 CLI，将现有 `polymarket_orderbook_snapshots` 转换为 normalized event stream 并输出聚合预览；先只做 dry-run / stdout 或 report file，不写入 schema，不接入 feature table。完成后再评估是否新增 aggregate table 和 `kline_pm_clob_agg` feature_set。
 
