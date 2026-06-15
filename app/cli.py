@@ -14,6 +14,7 @@ from app.models.registry import clean_legacy_model_registry_versions, sync_model
 from app.services.realtime import refresh_and_predict
 from app.services.status import data_quality_events, data_status, system_status, table_counts, training_status, worker_status
 from app.storage.migrations import init_db
+from app.training.feature_set_candidates import resolve_feature_set_candidates
 from app.training.feature_set_recommendations import recommend_feature_sets
 from app.training.train import train_direction_model, train_return_model
 from app.training.walk_forward import DEFAULT_ABLATION_FEATURE_SETS, recent_walk_forward_runs, walk_forward_feature_set_ablation, walk_forward_validate
@@ -145,6 +146,15 @@ def main() -> None:
     x.add_argument('--metric')
     x.add_argument('--limit', type=int, default=100)
 
+    x = sub.add_parser('feature-set-candidates')
+    x.add_argument('--asset')
+    x.add_argument('--interval')
+    x.add_argument('--target')
+    x.add_argument('--baseline-feature-set', default='kline_ta')
+    x.add_argument('--metric')
+    x.add_argument('--limit', type=int, default=100)
+    x.add_argument('--require-gate-pass', action='store_true')
+
     a = p.parse_args()
     if a.cmd == 'init-db':
         print(init_db())
@@ -250,6 +260,16 @@ def main() -> None:
             metric=a.metric,
             limit=a.limit,
         ))
+    elif a.cmd == 'feature-set-candidates':
+        recommendations = recommend_feature_sets(
+            asset=a.asset,
+            interval=a.interval,
+            target=a.target,
+            baseline_feature_set=a.baseline_feature_set,
+            metric=a.metric,
+            limit=a.limit,
+        )
+        _print(resolve_feature_set_candidates(recommendations, require_gate_pass=a.require_gate_pass))
 
 
 if __name__ == '__main__':

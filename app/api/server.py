@@ -15,6 +15,7 @@ from app.services.realtime import realtime_loop, refresh_and_predict
 from app.services.status import data_quality_events, data_status, prediction_status, system_status, table_counts, training_status, worker_status
 from app.storage.db import fetch_all, fetch_one
 from app.storage.migrations import init_db
+from app.training.feature_set_candidates import resolve_feature_set_candidates
 from app.training.feature_set_recommendations import recommend_feature_sets
 from app.training.train import train_direction_model, train_return_model
 from app.training.walk_forward import DEFAULT_ABLATION_FEATURE_SETS, recent_walk_forward_runs, walk_forward_feature_set_ablation, walk_forward_validate
@@ -160,6 +161,20 @@ def feature_set_recommendations(
     limit: int = 100,
 ):
     return recommend_feature_sets(asset, interval, target, baseline_feature_set, metric, limit)
+
+
+@app.get('/api/models/feature-set-candidates')
+def feature_set_candidates(
+    asset: str | None = None,
+    interval: str | None = None,
+    target: str | None = None,
+    baseline_feature_set: str = 'kline_ta',
+    metric: str | None = None,
+    limit: int = 100,
+    require_gate_pass: bool = False,
+):
+    recommendations = recommend_feature_sets(asset, interval, target, baseline_feature_set, metric, limit)
+    return resolve_feature_set_candidates(recommendations, require_gate_pass=require_gate_pass)
 
 
 @app.post('/api/models/sync')

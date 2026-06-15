@@ -630,12 +630,13 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 3. ✅ 保存 feature importance 和 validation curve。
 4. ✅ API 展示 top feature importance。
 
-### 第 6 个提交：feature ablation（进行中，已完成手动 ablation、只读推荐与交接准备，2026-06-15）
+### 第 6 个提交：feature ablation（进行中，已完成手动 ablation、只读推荐、候选决策与交接准备，2026-06-15）
 
 1. ✅ 批量跑 feature_set walk-forward。
 2. ✅ 输出相对增益。
 3. ✅ 新增只读 feature_set 推荐函数 / CLI / API，不自动修改 trainer 默认配置。
-4. 将 gating 默认候选 feature_set 从固定 `all` 改为“最近评估最优且通过 gate”。
+4. ✅ 新增只读候选 feature_set 决策纯函数 / CLI / API，不修改 trainer 默认配置。
+5. 将 trainer gating 默认候选 feature_set 从固定 `all` 接入“最近评估最优且通过 gate”。
 
 ## 6. 验收命令
 
@@ -1403,3 +1404,49 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 - `git status --short`：存在既有 `AGENTS.md` 修改和多个未跟踪子目录 `AGENTS.md`；本轮不纳入提交。
 - `git log --oneline -10`：确认 `930a366 feat: recommend feature sets from ablation results` 为当前最新功能提交。
 - 本轮只修改文档，无代码路径变化。
+
+## 23. 2026-06-15 执行记录：第 6 个提交 feature-set 候选决策纯函数
+
+执行范围：继续推进“第 6 个提交：feature ablation”的第三小步，新增只读 feature_set 候选决策层。该层只消费 `recommend_feature_sets(...)` 输出和可选 gate 判定结果，不写数据库、不修改 `.env`、不自动 promote active model、不修改 trainer 默认 `train_feature_set`，不改变研究系统边界。
+
+完成内容：
+
+- 新增 `app/training/feature_set_candidates.py`：
+  - 新增 `select_gate_candidate_feature_set(...)` 纯函数。
+  - 新增 `resolve_feature_set_candidates(...)` 批量解析函数。
+  - 保守选择规则：`recommendation.status == 'ok'`、`recommended_feature_set` 存在、metric 和 score 存在、`baseline_score` 存在、`improvement_vs_baseline > 0`、推荐 candidate run metric 可用。
+  - 支持可选传入 `gate_decision`，也支持 `require_gate_pass=True` 时强制要求已有 gate 判定通过。
+  - 输出结构包含 `selected_feature_set`、`status`、`reason`、`checks`、`source_type`、`source_preference`、`gate_status`、`recommendation`。
+- 更新 `app/cli.py`：新增只读命令 `python -m app.cli feature-set-candidates ...`。
+- 更新 `app/api/server.py`：新增只读接口 `GET /api/models/feature-set-candidates`。
+- 新增 `tests/test_feature_set_candidates.py`：
+  - 覆盖 baseline 存在且 improvement 为正时选择推荐 feature_set。
+  - 覆盖 baseline 缺失时拒绝。
+  - 覆盖 improvement 非正时拒绝。
+  - 覆盖 metric 缺失时拒绝。
+  - 覆盖 direction 高越好和 return 低越好两种方向。
+  - 覆盖 `require_gate_pass=True` 时必须有通过的 gate 判定。
+- 更新推荐执行顺序：第 6 个提交中“候选 feature_set 决策纯函数 / CLI / API”标记完成；剩余任务是下一小步把 trainer gating 候选 feature_set 从固定 `settings.train_feature_set` 接入该决策函数。
+
+验证结果：
+
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_feature_set_candidates.py tests/test_feature_set_recommendations.py`：通过，`11 passed`。
+- 本地 compile：`uv run --with pytest python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest python -m pytest -q`：通过，`44 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api`：通过，`api` 已重建 / 重启。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，`44 passed`。
+- `/api/health`：返回 `{"ok":true}`。
+- `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=547`、`predictions=692`、`training_runs=89`。
+- `/api/workers/status`：确认 `data-worker`、`predictor`、`trainer` 三个 worker 状态均为 `ok`。
+- CLI smoke：`docker compose exec -T api python -m app.cli feature-set-candidates --asset BTC --interval 5m --target future_direction_1 --limit 5`：通过，当前真实数据因缺少 `kline_ta` baseline 返回 `status='rejected'`，符合保守规则。
+- API smoke：`GET /api/models/feature-set-candidates?asset=BTC&interval=5m&target=future_direction_1&limit=5`：通过，返回与 CLI 一致的只读候选决策。
+
+遗留风险：
+
+- 本轮新增候选决策层仍然只读，不会改变真实 trainer 训练 feature_set，也不会自动 promote。
+- 如果最近推荐结果不是完整 ablation 来源，函数会显示 `source_preference='fallback_walk_forward'`，但当前默认不强制拒绝非 ablation 来源；推荐层本身仍优先选择 ablation run。
