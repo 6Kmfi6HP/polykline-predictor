@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from app.features.build_feature_bar import build_and_store
+from app.inference.predictor import predict_latest
+from app.config import get_settings
+from app.services.realtime import realtime_loop, refresh_and_predict
+from app.models.registry import model_performance
+from app.storage.db import fetch_all, fetch_one
+from app.storage.migrations import init_db
+from app.training.train import train_direction_model, train_return_model
+from app.training.walk_forward import walk_forward_validate
+
+app = FastAPI(title='PolyKlinePredictor', version='0.1.0')
+init_db()
+DASH = Path(__file__).resolve().parents[2] / 'dashboard'
+app.mount('/static', StaticFiles(directory=str(DASH)), name='static')
+
+@app.on_event('startup')
+async def start_realtime_refresh():
+    if get_settings().realtime_enabled:
+        asyncio.create_task(realtime_loop())
+
+@app.get('/')
+def index(): return FileResponse(DASH / 'index.html')
+
+@app.get('/api/health')
+def health(): return {'ok': True}
+
+@app.get('/api/counts')
+def counts():
+    tables = ['crypto_klines','polymarket_slots','polymarket_orderbook_snapshots','futures_sentiment','feature_bars','labels','model_registry','predictions']
+    return {t: fetch_one(f'SELECT COUNT(*) AS c FROM {t}')['c'] for t in tables}
+
+@app.get('/api/predictions/latest')
+def latest_prediction(asset: str = Query('BTC'), interval: str = Query('5m'), refresh: bool = Query(False)):
+    if refresh:
+        try:
+            return refresh_and_predict(asset, interval, collect_polymarket=True)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=str(e))
+    row = fetch_one('SELECT * FROM predictions WHERE asset=? AND interval=? ORDER BY ts DESC, id DESC LIMIT 1', (asset.upper(), interval))
+    if row: return row
+    try: return predict_latest(asset, interval)
+    except Exception as e: raise HTTPException(status_code=404, detail=str(e))
+
+@app.post('/api/predictions/refresh')
+def refresh_prediction(asset: str = Query('BTC'), interval: str = Query('5m'), collect_polymarket: bool = Query(True)):
+    try:
+        return refresh_and_predict(asset, interval, collect_polymarket=collect_polymarket)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get('/api/predictions/history')
+def prediction_history(asset: str = 'BTC', interval: str = '5m', limit: int = 100):
+    return fetch_all('SELECT * FROM predictions WHERE asset=? AND interval=? ORDER BY ts DESC, id DESC LIMIT ?', (asset.upper(), interval, min(limit, 1000)))
+
+@app.get('/api/features/latest')
+def latest_features(asset: str = 'BTC', interval: str = '5m'):
+    row = fetch_one('SELECT * FROM feature_bars WHERE asset=? AND interval=? ORDER BY bar_open_time DESC LIMIT 1', (asset.upper(), interval))
+    if not row: raise HTTPException(status_code=404, detail='no feature rows')
+    return row
+
+class TrainingRequest(BaseModel):
+    asset: str = 'BTC'; interval: str = '5m'; target: str | None = None; kind: str = 'all'; feature_set: str = 'all'
+
+@app.post('/api/training/run')
+def training(req: TrainingRequest):
+    build_and_store(req.asset, req.interval)
+    results = []; horizons = [1,3,5]
+    if req.target:
+        horizons = [int(req.target.rsplit('_',1)[-1])]
+        req.kind = 'direction' if 'direction' in req.target else 'return'
+    for h in horizons:
+        if req.kind in ('direction','all'): results.append(train_direction_model(req.asset, req.interval, h, req.feature_set))
+        if req.kind in ('return','all'): results.append(train_return_model(req.asset, req.interval, h, req.feature_set))
+    return {'results': results}
+
+@app.get('/api/models/performance')
+def performance(asset: str | None = None, interval: str | None = None): return model_performance(asset, interval)
+
+@app.post('/api/models/walk-forward')
+def wf(asset: str, interval: str, target: str, feature_set: str = 'all', train_size: int = 2000, test_size: int = 288):
+    return walk_forward_validate(asset, interval, target, feature_set, train_size, test_size)

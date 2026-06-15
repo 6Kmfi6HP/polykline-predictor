@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>PolyKlinePredictor</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070b16;
+      --panel: #101827;
+      --panel2: #151f33;
+      --line: #26344f;
+      --text: #eef4ff;
+      --muted: #9aa8c3;
+      --green: #38d996;
+      --red: #ff647c;
+      --yellow: #f7c948;
+      --blue: #6ca8ff;
+      --page-x: clamp(14px, 4vw, 44px);
+      --radius-lg: clamp(16px, 2vw, 24px);
+      --card-pad: clamp(14px, 2vw, 20px);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { width: 100%; min-width: 0; overflow-x: hidden; }
+    body {
+      width: 100%;
+      min-width: 0;
+      margin: 0;
+      overflow-x: hidden;
+      background: radial-gradient(circle at top left,#18274a 0,#070b16 36%,#050812 100%);
+      color: var(--text);
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      text-rendering: optimizeLegibility;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    header {
+      width: 100%;
+      padding: clamp(16px, 3vw, 24px) var(--page-x);
+      border-bottom: 1px solid rgba(255,255,255,.08);
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    h1 { margin: 0; font-size: clamp(24px, 5vw, 38px); letter-spacing: -0.04em; line-height: 1.05; }
+    h2, h3 { margin: 0 0 12px; line-height: 1.2; }
+    h2 { font-size: clamp(18px, 2.2vw, 24px); }
+    h3 { font-size: clamp(16px, 2vw, 19px); }
+    p { margin: 0; }
+    b { min-width: 0; }
+
+    .subtitle { color: var(--muted); margin-top: 6px; max-width: 760px; line-height: 1.55; }
+
+    .controls {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      min-width: 0;
+    }
+    select, button {
+      min-height: 42px;
+      background:#111b2f;
+      color:var(--text);
+      border:1px solid #344663;
+      border-radius: 12px;
+      padding: 10px 12px;
+      font-weight: 650;
+      font: inherit;
+    }
+    button { cursor:pointer; }
+    button:hover { border-color: var(--blue); }
+
+    main {
+      width: 100%;
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: clamp(16px, 3vw, 24px) var(--page-x) 44px;
+      display:grid;
+      gap: clamp(14px, 2vw, 18px);
+    }
+
+    .hero {
+      width: 100%;
+      min-width: 0;
+      background: linear-gradient(135deg, rgba(108,168,255,.18), rgba(56,217,150,.08));
+      border:1px solid rgba(108,168,255,.28);
+      border-radius: var(--radius-lg);
+      padding: clamp(18px,3vw,34px);
+      display:grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(240px, .75fr);
+      gap: clamp(16px, 3vw, 24px);
+      align-items:center;
+      box-shadow: 0 24px 80px rgba(0,0,0,.28);
+      overflow: hidden;
+    }
+    .verdict { font-size: clamp(28px, 6vw, 58px); font-weight: 850; letter-spacing: -0.06em; line-height: .98; margin-bottom: 12px; overflow-wrap: anywhere; }
+    .verdict.up { color: var(--green); }
+    .verdict.down { color: var(--red); }
+    .verdict.neutral { color: var(--yellow); }
+    .explain { font-size: clamp(14px,1.8vw,20px); color: #cbd7ee; line-height:1.55; max-width: 850px; }
+    .hero-meta { display:grid; gap:10px; min-width: 0; align-content: start; }
+    .pill {
+      min-width: 0;
+      border:1px solid rgba(255,255,255,.1);
+      background: rgba(255,255,255,.06);
+      border-radius: 999px;
+      padding: 9px 12px;
+      color:#dce7fb;
+      display:flex;
+      gap:8px;
+      align-items:center;
+      width:100%;
+      max-width:100%;
+      overflow:hidden;
+    }
+    .pill b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+
+    .grid { display:grid; gap: clamp(14px, 2vw, 18px); grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .card {
+      min-width: 0;
+      width: 100%;
+      background: rgba(16,24,39,.92);
+      border:1px solid rgba(255,255,255,.08);
+      border-radius: 20px;
+      padding: var(--card-pad);
+      overflow: hidden;
+    }
+    .horizon { display:grid; gap:14px; }
+    .h-title { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap: wrap; }
+    .badge { border-radius:999px; padding:6px 10px; font-weight:800; font-size:13px; white-space: nowrap; }
+    .badge.up { background:rgba(56,217,150,.14); color:var(--green); }
+    .badge.down { background:rgba(255,100,124,.14); color:var(--red); }
+    .badge.neutral { background:rgba(247,201,72,.16); color:var(--yellow); }
+    .big-number { font-size: clamp(28px, 5vw, 34px); font-weight: 850; letter-spacing:-.05em; line-height: 1; }
+    .metric-line { display:flex; justify-content:space-between; gap:12px; color:var(--muted); border-top:1px solid rgba(255,255,255,.08); padding-top:10px; flex-wrap: wrap; }
+    .metric-line b { color: var(--text); }
+    .meter { height:10px; background:#26344f; border-radius:999px; overflow:hidden; }
+    .meter > div { height:100%; width:0%; transition: width .35s ease; background: var(--blue); }
+    .meter > div.up { background: var(--green); }
+    .meter > div.down { background: var(--red); }
+
+    .section-grid { display:grid; gap: clamp(14px, 2vw, 18px); grid-template-columns: minmax(0,1.25fr) minmax(300px,.75fr); }
+    .comparison { display:grid; gap:12px; min-width: 0; }
+    .row { display:grid; grid-template-columns: minmax(112px, 150px) minmax(120px, 1fr) minmax(54px, auto); gap:12px; align-items:center; color:#dce7fb; min-width: 0; }
+    .row b:first-child { overflow-wrap: anywhere; }
+    .bar { height:13px; background:#26344f; border-radius:999px; overflow:hidden; min-width: 0; }
+    .bar span { display:block; height:100%; width:0%; background:var(--blue); transition:width .35s; }
+    .status { padding:14px; border-radius:16px; background:rgba(255,255,255,.05); border:1px solid rgba(255,255,255,.08); color:#dce7fb; line-height:1.55; }
+    .status.good { border-color:rgba(56,217,150,.35); }
+    .status.warn { border-color:rgba(247,201,72,.35); }
+    .muted { color: var(--muted); font-size: 13px; line-height: 1.55; }
+
+    .chart-card { min-height: clamp(320px, 46vw, 460px); }
+    .chart-wrap {
+      position: relative;
+      width: 100%;
+      height: clamp(240px, 42vw, 360px);
+      min-width: 0;
+      overflow: hidden;
+    }
+    canvas { display:block; width:100% !important; height:100% !important; }
+
+    .raw-grid { display:grid; gap: clamp(14px, 2vw, 18px); grid-template-columns: repeat(2,minmax(0,1fr)); }
+    details summary { cursor:pointer; color:#dce7fb; font-weight:750; line-height: 1.35; }
+    pre {
+      width: 100%;
+      white-space:pre-wrap;
+      overflow-wrap:anywhere;
+      word-break:break-word;
+      max-height:360px;
+      overflow:auto;
+      color:#b8c6df;
+      background:#080d18;
+      border:1px solid rgba(255,255,255,.07);
+      padding:14px;
+      border-radius:14px;
+      font-size: clamp(11px, 1.8vw, 13px);
+    }
+    .error { border:1px solid rgba(255,100,124,.45); background:rgba(255,100,124,.08); color:#ffd9df; padding:14px; border-radius:14px; line-height: 1.55; }
+
+    @media (max-width: 1100px) {
+      .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .section-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 760px) {
+      header { align-items: stretch; }
+      header > div:first-child, .controls { width: 100%; }
+      .controls { display:grid; grid-template-columns: 1fr 1fr; justify-content: stretch; }
+      .controls button { grid-column: 1 / -1; width: 100%; }
+      select, button { width: 100%; }
+      .hero, .grid, .raw-grid { grid-template-columns: 1fr; }
+      .hero { align-items: start; }
+      .row { grid-template-columns: 1fr; gap: 8px; }
+      .row b:last-child { justify-self: start; }
+      .chart-card { min-height: 320px; }
+      .chart-wrap { height: 260px; }
+    }
+
+    @media (max-width: 430px) {
+      :root { --page-x: 12px; }
+      header { gap: 12px; }
+      .controls { grid-template-columns: 1fr; }
+      .hero { padding: 16px; border-radius: 18px; }
+      .card { border-radius: 16px; }
+      .pill { border-radius: 14px; align-items: flex-start; }
+      .metric-line { display: grid; grid-template-columns: 1fr; }
+      .chart-wrap { height: 230px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>PolyKlinePredictor</h1>
+      <p class="subtitle">把模型预测、Polymarket 群体预期和未来 K 线含义翻译成人能直接理解的结论。</p>
+    </div>
+    <div class="controls">
+      <select id="asset"><option>BTC</option><option>ETH</option><option>SOL</option><option>XRP</option></select>
+      <select id="interval"><option>5m</option><option>15m</option><option>1m</option></select>
+      <button onclick="refreshAll(true)">立即刷新预测</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" id="hero">
+      <div>
+        <div id="mainVerdict" class="verdict neutral">等待预测</div>
+        <p id="plainSummary" class="explain">正在读取最新预测。页面会优先显示“未来几根 K 线大概率向上还是向下”，而不是先展示一堆字段。</p>
+      </div>
+      <div class="hero-meta">
+        <span class="pill">资产周期：<b id="pairLabel">-</b></span>
+        <span class="pill">更新时间：<b id="predTime">-</b></span>
+        <span class="pill">当前价格：<b id="latestPrice">-</b></span>
+        <span class="pill">整体置信度：<b id="confidencePill">-</b></span>
+        <span class="pill">数据状态：<b id="dataStatus">-</b></span>
+        <span class="pill">模型版本：<b id="modelVersion">-</b></span>
+      </div>
+    </section>
+
+    <section class="grid">
+      <article class="card horizon" id="h1Card">
+        <div class="h-title"><h3>下一根 K 线</h3><span id="h1Badge" class="badge neutral">-</span></div>
+        <div id="h1Prob" class="big-number">-</div>
+        <div class="meter"><div id="h1Meter"></div></div>
+        <div class="metric-line"><span>预测收益率</span><b id="h1Return">-</b></div>
+        <div class="metric-line"><span>预测价格</span><b id="h1Price">-</b></div>
+        <p id="h1Text" class="muted">用于判断最近 5 分钟方向。</p>
+      </article>
+      <article class="card horizon" id="h3Card">
+        <div class="h-title"><h3>未来 3 根 K 线</h3><span id="h3Badge" class="badge neutral">-</span></div>
+        <div id="h3Prob" class="big-number">-</div>
+        <div class="meter"><div id="h3Meter"></div></div>
+        <div class="metric-line"><span>预测收益率</span><b id="h3Return">-</b></div>
+        <div class="metric-line"><span>预测价格</span><b id="h3Price">-</b></div>
+        <p id="h3Text" class="muted">用于判断短线连续性。</p>
+      </article>
+      <article class="card horizon" id="h5Card">
+        <div class="h-title"><h3>未来 5 根 K 线</h3><span id="h5Badge" class="badge neutral">-</span></div>
+        <div id="h5Prob" class="big-number">-</div>
+        <div class="meter"><div id="h5Meter"></div></div>
+        <div class="metric-line"><span>预测收益率</span><b id="h5Return">-</b></div>
+        <div class="metric-line"><span>预测价格</span><b id="h5Price">-</b></div>
+        <p id="h5Text" class="muted">用于判断 25 分钟级别倾向。</p>
+      </article>
+    </section>
+
+    <section class="section-grid">
+      <article class="card">
+        <h2>模型 vs Polymarket</h2>
+        <p class="muted" style="margin-bottom:14px">这里看的是“机器学习模型”和“预测市场人群价格”是否一致。一致时信号更容易理解，分歧时应降低信任。</p>
+        <div class="comparison">
+          <div class="row"><b>模型 下一根 UP</b><div class="bar"><span id="modelBar"></span></div><b id="modelBarText">-</b></div>
+          <div class="row"><b>Polymarket UP</b><div class="bar"><span id="pmBar"></span></div><b id="pmBarText">-</b></div>
+          <div class="row"><b>PM Edge</b><div class="bar"><span id="edgeBar"></span></div><b id="edgeBarText">-</b></div>
+        </div>
+      </article>
+      <article class="card">
+        <h2>信号解释</h2>
+        <div id="signalStatus" class="status">暂无解释。</div>
+      </article>
+    </section>
+
+    <section class="card chart-card">
+      <h2>预测历史</h2>
+      <p class="muted" style="margin-bottom:12px">曲线越接近 1，模型越偏向看涨；越接近 0，越偏向看跌；0.5 附近表示方向不明显。</p>
+      <div class="chart-wrap"><canvas id="historyChart"></canvas></div>
+    </section>
+
+    <section class="raw-grid">
+      <details class="card">
+        <summary>技术细节：最新特征 JSON</summary>
+        <pre id="features">-</pre>
+      </details>
+      <details class="card">
+        <summary>技术细节：数据库计数</summary>
+        <pre id="counts">-</pre>
+      </details>
+    </section>
+  </main>
+
+  <script src="/static/charts.js"></script>
+</body>
+</html>

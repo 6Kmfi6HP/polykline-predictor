@@ -1,0 +1,11 @@
+services:
+  polykline-predictor:
+    build: .
+    container_name: polykline-predictor
+    env_file: .env
+    ports:
+      - "8088:8088"
+    volumes:
+      - ./data:/app/data
+      - ./models:/app/models
+    restart: unless-stopped

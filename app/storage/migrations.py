@@ -1,0 +1,46 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+from app.config import get_settings
+from app.storage.db import connect, execute_script
+
+
+def init_db(db_path: str | Path | None = None) -> Path:
+    target = Path(db_path) if db_path else get_settings().db_path
+    schema = Path(__file__).with_name('schema.sql').read_text(encoding='utf-8')
+    execute_script(schema, target)
+    _ensure_runtime_columns(target)
+    return target
+
+
+def _ensure_runtime_columns(db_path: Path) -> None:
+    with connect(db_path) as conn:
+        cols = {row[1] for row in conn.execute('PRAGMA table_info(polymarket_slots)').fetchall()}
+        if 'horizon_minutes' not in cols:
+            conn.execute('ALTER TABLE polymarket_slots ADD COLUMN horizon_minutes INTEGER NOT NULL DEFAULT 5')
+        if 'source' not in cols:
+            conn.execute("ALTER TABLE polymarket_slots ADD COLUMN source TEXT DEFAULT 'clob_sampling_markets'")
+        conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_pm_slots_asset_horizon_slot ON polymarket_slots(asset, horizon_minutes, slot_ts)')
+        cols = {row[1] for row in conn.execute('PRAGMA table_info(polymarket_orderbook_snapshots)').fetchall()}
+        if 'horizon_minutes' not in cols:
+            conn.execute('ALTER TABLE polymarket_orderbook_snapshots ADD COLUMN horizon_minutes INTEGER DEFAULT 5')
+        cols = {row[1] for row in conn.execute('PRAGMA table_info(predictions)').fetchall()}
+        for name in ['latest_price', 'pred_price_1', 'pred_price_3', 'pred_price_5']:
+            if name not in cols:
+                conn.execute(f'ALTER TABLE predictions ADD COLUMN {name} REAL')
+        for name in ['data_status', 'refresh_error']:
+            if name not in cols:
+                conn.execute(f'ALTER TABLE predictions ADD COLUMN {name} TEXT')
+        conn.commit()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--db')
+    args = parser.parse_args()
+    print(init_db(args.db))
+
+if __name__ == '__main__':
+    main()
