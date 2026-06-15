@@ -151,6 +151,21 @@ CREATE TABLE IF NOT EXISTS model_registry (
     created_at INTEGER DEFAULT (strftime('%s','now')),
     UNIQUE(asset, interval, target, model_version)
 );
+
+CREATE TABLE IF NOT EXISTS active_models (
+    asset TEXT NOT NULL,
+    interval TEXT NOT NULL,
+    target TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    feature_set TEXT NOT NULL,
+    selected_at INTEGER NOT NULL,
+    selection_status TEXT NOT NULL,
+    selection_reason TEXT,
+    metrics_json TEXT,
+    baseline_metrics_json TEXT,
+    PRIMARY KEY(asset, interval, target)
+);
+
 CREATE TABLE IF NOT EXISTS predictions (
     id INTEGER PRIMARY KEY,
     asset TEXT NOT NULL,
@@ -198,6 +213,29 @@ CREATE TABLE IF NOT EXISTS training_runs (
     error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_training_runs_asset_interval_started ON training_runs(asset, interval, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS walk_forward_runs (
+    id INTEGER PRIMARY KEY,
+    asset TEXT NOT NULL,
+    interval TEXT NOT NULL,
+    target TEXT NOT NULL,
+    feature_set TEXT NOT NULL,
+    model_version TEXT,
+    train_size INTEGER,
+    test_size INTEGER,
+    step_size INTEGER,
+    gap_bars INTEGER,
+    fold_count INTEGER,
+    summary_metrics_json TEXT,
+    fold_metrics_json TEXT,
+    baseline_metrics_json TEXT,
+    status TEXT NOT NULL,
+    error TEXT,
+    started_at INTEGER,
+    finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_walk_forward_runs_asset_interval_target_started
+    ON walk_forward_runs(asset, interval, target, started_at DESC);
 
 CREATE TABLE IF NOT EXISTS worker_heartbeats (
     name TEXT PRIMARY KEY,

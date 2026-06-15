@@ -15,8 +15,10 @@ COUNT_TABLES = [
     'feature_bars',
     'labels',
     'model_registry',
+    'active_models',
     'predictions',
     'training_runs',
+    'walk_forward_runs',
     'data_quality_events',
 ]
 

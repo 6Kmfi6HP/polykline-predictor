@@ -47,6 +47,23 @@ def _int_env(name: str, default: str) -> int:
         return int(default)
 
 
+def _optional_int_env(name: str) -> int | None:
+    raw = os.getenv(name, '').strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except Exception:
+        return None
+
+
+def _float_env(name: str, default: str) -> float:
+    try:
+        return float(os.getenv(name, default))
+    except Exception:
+        return float(default)
+
+
 @dataclass(frozen=True)
 class Settings:
     db_path: Path = Path(os.getenv('POLYKLINE_DB_PATH', 'data/app.db'))
@@ -89,6 +106,27 @@ class Settings:
     train_feature_set: str = os.getenv('POLYKLINE_TRAIN_FEATURE_SET', 'all')
     train_kinds: list[str] = field(default_factory=lambda: _csv_lower_env('POLYKLINE_TRAIN_KINDS', 'direction,return'))
     train_horizons: list[int] = field(default_factory=lambda: _csv_int_env('POLYKLINE_TRAIN_HORIZONS', '1,3,5'))
+
+    # Candidate model gating. Pure selection rules are implemented in
+    # app.models.selection; workers will consume these settings in a later step.
+    model_gate_enabled: bool = _bool_env('POLYKLINE_MODEL_GATE_ENABLED', '1')
+    gate_min_auc: float = _float_env('POLYKLINE_GATE_MIN_AUC', '0.52')
+    gate_min_directional_hit_rate: float = _float_env('POLYKLINE_GATE_MIN_DIRECTIONAL_HIT_RATE', '0.52')
+    gate_max_brier_delta: float = _float_env('POLYKLINE_GATE_MAX_BRIER_DELTA', '0.0')
+    gate_min_top_conf_precision_delta: float = _float_env('POLYKLINE_GATE_MIN_TOP_CONF_PRECISION_DELTA', '0.01')
+    gate_min_rmse_improvement: float = _float_env('POLYKLINE_GATE_MIN_RMSE_IMPROVEMENT', '0.0')
+    gate_max_sharpe_decline: float = _float_env('POLYKLINE_GATE_MAX_SHARPE_DECLINE', '0.0')
+
+    # Optional post-training walk-forward evaluation. Keep disabled by default
+    # until fold sizes are tuned for the deployment's CPU budget.
+    walk_forward_enabled: bool = _bool_env('POLYKLINE_WALK_FORWARD_ENABLED', '0')
+    walk_forward_train_size: int = _int_env('POLYKLINE_WALK_FORWARD_TRAIN_SIZE', '2000')
+    walk_forward_test_size: int = _int_env('POLYKLINE_WALK_FORWARD_TEST_SIZE', '288')
+    walk_forward_step_size: int = _int_env('POLYKLINE_WALK_FORWARD_STEP_SIZE', '288')
+    walk_forward_gap_bars: int = _int_env('POLYKLINE_WALK_FORWARD_GAP_BARS', '5')
+    walk_forward_min_folds: int = _int_env('POLYKLINE_WALK_FORWARD_MIN_FOLDS', '2')
+    walk_forward_max_train_size: int | None = _optional_int_env('POLYKLINE_WALK_FORWARD_MAX_TRAIN_SIZE')
+    walk_forward_expanding: bool = _bool_env('POLYKLINE_WALK_FORWARD_EXPANDING', '0')
 
     # Prediction worker
     predictor_enabled: bool = _bool_env('POLYKLINE_PREDICTOR_ENABLED', '1')

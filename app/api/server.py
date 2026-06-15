@@ -16,7 +16,7 @@ from app.services.status import data_quality_events, data_status, prediction_sta
 from app.storage.db import fetch_all, fetch_one
 from app.storage.migrations import init_db
 from app.training.train import train_direction_model, train_return_model
-from app.training.walk_forward import walk_forward_validate
+from app.training.walk_forward import recent_walk_forward_runs, walk_forward_validate
 
 app = FastAPI(title='PolyKlinePredictor', version='0.1.0')
 init_db()
@@ -149,6 +149,42 @@ def sync_models():
     return {'synced': sync_model_registry_from_artifacts(), 'legacy_deleted': clean_legacy_model_registry_versions()}
 
 
+@app.get('/api/models/walk-forward')
+def walk_forward_runs_endpoint(
+    asset: str | None = None,
+    interval: str | None = None,
+    target: str | None = None,
+    limit: int = 20,
+):
+    return recent_walk_forward_runs(asset, interval, target, limit)
+
+
 @app.post('/api/models/walk-forward')
-def wf(asset: str, interval: str, target: str, feature_set: str = 'all', train_size: int = 2000, test_size: int = 288):
-    return walk_forward_validate(asset, interval, target, feature_set, train_size, test_size)
+def wf(
+    asset: str,
+    interval: str,
+    target: str,
+    feature_set: str = 'all',
+    train_size: int = 2000,
+    test_size: int = 288,
+    step_size: int = 288,
+    gap_bars: int = 0,
+    max_train_size: int | None = None,
+    expanding: bool = False,
+    persist: bool = True,
+    model_version: str | None = None,
+):
+    return walk_forward_validate(
+        asset,
+        interval,
+        target,
+        feature_set=feature_set,
+        train_size=train_size,
+        test_size=test_size,
+        step_size=step_size,
+        gap_bars=gap_bars,
+        max_train_size=max_train_size,
+        expanding=expanding,
+        persist=persist,
+        model_version=model_version,
+    )

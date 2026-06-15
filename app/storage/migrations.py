@@ -38,6 +38,41 @@ def _ensure_runtime_columns(db_path: Path) -> None:
             status TEXT NOT NULL, started_at INTEGER, finished_at INTEGER, rows_used INTEGER,
             models_trained INTEGER, error TEXT)''')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_training_runs_asset_interval_started ON training_runs(asset, interval, started_at DESC)')
+        conn.execute('''CREATE TABLE IF NOT EXISTS walk_forward_runs (
+            id INTEGER PRIMARY KEY,
+            asset TEXT NOT NULL,
+            interval TEXT NOT NULL,
+            target TEXT NOT NULL,
+            feature_set TEXT NOT NULL,
+            model_version TEXT,
+            train_size INTEGER,
+            test_size INTEGER,
+            step_size INTEGER,
+            gap_bars INTEGER,
+            fold_count INTEGER,
+            summary_metrics_json TEXT,
+            fold_metrics_json TEXT,
+            baseline_metrics_json TEXT,
+            status TEXT NOT NULL,
+            error TEXT,
+            started_at INTEGER,
+            finished_at INTEGER
+        )''')
+        conn.execute('''CREATE INDEX IF NOT EXISTS idx_walk_forward_runs_asset_interval_target_started
+            ON walk_forward_runs(asset, interval, target, started_at DESC)''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS active_models (
+            asset TEXT NOT NULL,
+            interval TEXT NOT NULL,
+            target TEXT NOT NULL,
+            model_version TEXT NOT NULL,
+            feature_set TEXT NOT NULL,
+            selected_at INTEGER NOT NULL,
+            selection_status TEXT NOT NULL,
+            selection_reason TEXT,
+            metrics_json TEXT,
+            baseline_metrics_json TEXT,
+            PRIMARY KEY(asset, interval, target)
+        )''')
         conn.execute('''CREATE TABLE IF NOT EXISTS worker_heartbeats (
             name TEXT PRIMARY KEY, status TEXT NOT NULL, last_seen INTEGER NOT NULL, details_json TEXT, error TEXT)''')
         conn.execute('''CREATE TABLE IF NOT EXISTS job_locks (

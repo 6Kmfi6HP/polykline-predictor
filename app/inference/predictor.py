@@ -4,7 +4,8 @@ import time
 import joblib
 import pandas as pd
 
-from app.models.registry import latest_model
+from app.models.registry import active_model, latest_model
+from app.services.status import record_quality_event
 from app.storage.db import fetch_one, insert_many, update_one
 
 
@@ -27,14 +28,14 @@ def predict_latest(asset: str, interval: str = '5m'):
     }
     versions = []; conf = []
     for h in (1,3,5):
-        dm = latest_model(asset, interval, f'future_direction_{h}')
-        if dm:
-            p = _one(dm, feature, prob=True); out[f'prob_up_{h}'] = p; conf.append(abs((p or 0.5)-0.5)*2); versions.append(dm['model_version'])
+        dm_value, dm_version = _predict_target_with_fallback(asset, interval, f'future_direction_{h}', feature, prob=True)
+        if dm_value is not None:
+            p = dm_value; out[f'prob_up_{h}'] = p; conf.append(abs((p or 0.5)-0.5)*2); versions.append(dm_version)
         elif feature.get('pm_up_prob') is not None:
             out[f'prob_up_{h}'] = feature.get('pm_up_prob')
-        rm = latest_model(asset, interval, f'future_return_{h}')
-        if rm:
-            out[f'pred_return_{h}'] = _one(rm, feature, prob=False); versions.append(rm['model_version'])
+        rm_value, rm_version = _predict_target_with_fallback(asset, interval, f'future_return_{h}', feature, prob=False)
+        if rm_value is not None:
+            out[f'pred_return_{h}'] = rm_value; versions.append(rm_version)
         if latest_price is not None and out.get(f'pred_return_{h}') is not None:
             out[f'pred_price_{h}'] = latest_price * (1.0 + float(out[f'pred_return_{h}']))
     out['confidence'] = sum(conf)/len(conf) if conf else None; out['model_version'] = ','.join(versions) if versions else 'fallback_pm_only'
@@ -44,6 +45,36 @@ def predict_latest(asset: str, interval: str = '5m'):
     else:
         insert_many('predictions', [out])
     return out
+
+
+def _predict_target_with_fallback(asset: str, interval: str, target: str, feature, prob: bool) -> tuple[float | None, str | None]:
+    active = active_model(asset, interval, target)
+    candidates = []
+    if active:
+        candidates.append(('active', active))
+    latest = latest_model(asset, interval, target, exclude_model_version=active.get('model_version') if active else None)
+    if latest and (not active or latest.get('model_version') != active.get('model_version')):
+        candidates.append(('fallback_latest' if active else 'latest', latest))
+    for source, row in candidates:
+        version = row.get('model_version')
+        if not row.get('artifact_path'):
+            _record_model_fallback(asset, interval, target, version, source, 'missing artifact_path')
+            continue
+        try:
+            return _one(row, feature, prob=prob), f'{source}:{version}'
+        except Exception as exc:
+            _record_model_fallback(asset, interval, target, version, source, f'{type(exc).__name__}: {exc}')
+    return None, None
+
+
+def _record_model_fallback(asset: str, interval: str, target: str, model_version: str | None, source: str, reason: str) -> None:
+    record_quality_event(
+        'prediction_model_fallback',
+        f'{target}: {source} model {model_version or "<none>"} unavailable; {reason}',
+        severity='warning',
+        asset=asset,
+        interval=interval,
+    )
 
 
 def _one(registry_row, feature, prob: bool):

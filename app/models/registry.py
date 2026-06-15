@@ -16,21 +16,97 @@ _ARTIFACT_RE = re.compile(
 )
 
 
-def latest_model(asset: str, interval: str, target: str):
+def latest_model(asset: str, interval: str, target: str, exclude_model_version: str | None = None):
     asset = asset.upper()
+    where_extra = ' AND model_version != ?' if exclude_model_version else ''
+    params = (asset, interval, target, exclude_model_version) if exclude_model_version else (asset, interval, target)
     row = fetch_one(
-        """SELECT * FROM model_registry
-           WHERE asset=? AND interval=? AND target=?
+        f"""SELECT * FROM model_registry
+           WHERE asset=? AND interval=? AND target=?{where_extra}
            ORDER BY (trained_until IS NOT NULL) DESC, created_at DESC, id DESC
            LIMIT 1""",
-        (asset, interval, target),
+        params,
     )
-    if not row:
+    if not row and not exclude_model_version:
         row = _latest_model_from_artifacts(asset, interval, target)
+    elif not row and exclude_model_version:
+        sync_model_registry_from_artifacts()
+        row = fetch_one(
+            f"""SELECT * FROM model_registry
+               WHERE asset=? AND interval=? AND target=?{where_extra}
+               ORDER BY (trained_until IS NOT NULL) DESC, created_at DESC, id DESC
+               LIMIT 1""",
+            params,
+        )
     if row:
         row['feature_columns'] = json.loads(row.get('feature_columns_json') or '[]')
         row['metrics'] = json.loads(row.get('metrics_json') or '{}')
     return row
+
+
+def active_model(asset: str, interval: str, target: str) -> dict[str, Any] | None:
+    asset = asset.upper()
+    row = fetch_one(
+        """SELECT * FROM active_models
+           WHERE asset=? AND interval=? AND target=?
+           LIMIT 1""",
+        (asset, interval, target),
+    )
+    if row:
+        row['metrics'] = _json_loads(row.get('metrics_json'), {})
+        row['baseline_metrics'] = _json_loads(row.get('baseline_metrics_json'), {})
+        _attach_active_artifact(row)
+    return row
+
+
+def _attach_active_artifact(row: dict[str, Any]) -> None:
+    registry_row = fetch_one(
+        'SELECT * FROM model_registry WHERE asset=? AND interval=? AND target=? AND model_version=? LIMIT 1',
+        (row['asset'], row['interval'], row['target'], row['model_version']),
+    )
+    if not registry_row:
+        return
+    row['model_kind'] = registry_row.get('model_kind')
+    row['artifact_path'] = registry_row.get('artifact_path')
+    row['feature_columns_json'] = registry_row.get('feature_columns_json')
+    row['feature_columns'] = _json_loads(registry_row.get('feature_columns_json'), [])
+    row['registry_metrics'] = _json_loads(registry_row.get('metrics_json'), {})
+    row['trained_until'] = registry_row.get('trained_until')
+    row['created_at'] = registry_row.get('created_at')
+    row['registry_id'] = registry_row.get('id')
+
+
+def promote_active_model(
+    asset: str,
+    interval: str,
+    target: str,
+    model_version: str,
+    feature_set: str,
+    *,
+    selection_status: str = 'promoted',
+    selection_reason: str | None = None,
+    metrics: dict[str, Any] | None = None,
+    baseline_metrics: dict[str, Any] | None = None,
+    selected_at: int | None = None,
+) -> dict[str, Any] | None:
+    if not model_version:
+        raise ValueError('model_version is required')
+    if not feature_set:
+        raise ValueError('feature_set is required')
+    row = {
+        'asset': asset.upper(),
+        'interval': interval,
+        'target': target,
+        'model_version': model_version,
+        'feature_set': feature_set,
+        'selected_at': int(selected_at or time.time()),
+        'selection_status': selection_status,
+        'selection_reason': selection_reason,
+        'metrics_json': json.dumps(metrics or {}, ensure_ascii=False),
+        'baseline_metrics_json': json.dumps(baseline_metrics or {}, ensure_ascii=False),
+    }
+    upsert_many('active_models', [row], ['asset', 'interval', 'target'])
+    return active_model(asset, interval, target)
 
 
 def model_performance(asset: str | None = None, interval: str | None = None):
@@ -138,3 +214,12 @@ def _artifact_metadata(path: Path) -> dict[str, Any] | None:
         'trained_until': int(trained_until) if trained_until else None,
         'created_at': created_at or int(time.time()),
     }
+
+
+def _json_loads(raw: Any, default: Any) -> Any:
+    if not raw:
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default

@@ -15,6 +15,7 @@ from app.services.realtime import refresh_and_predict
 from app.services.status import data_quality_events, data_status, system_status, table_counts, training_status, worker_status
 from app.storage.migrations import init_db
 from app.training.train import train_direction_model, train_return_model
+from app.training.walk_forward import recent_walk_forward_runs, walk_forward_validate
 
 
 def _print(obj: Any) -> None:
@@ -101,6 +102,26 @@ def main() -> None:
     x.add_argument('--asset')
     x.add_argument('--interval')
 
+    x = sub.add_parser('walk-forward')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+    x.add_argument('--target', required=True)
+    x.add_argument('--feature-set', default='all')
+    x.add_argument('--train-size', type=int, default=2000)
+    x.add_argument('--test-size', type=int, default=288)
+    x.add_argument('--step-size', type=int, default=288)
+    x.add_argument('--gap-bars', type=int, default=0)
+    x.add_argument('--max-train-size', type=int)
+    x.add_argument('--expanding', action='store_true')
+    x.add_argument('--model-version')
+    x.add_argument('--no-persist', action='store_true')
+
+    x = sub.add_parser('walk-forward-runs')
+    x.add_argument('--asset')
+    x.add_argument('--interval')
+    x.add_argument('--target')
+    x.add_argument('--limit', type=int, default=20)
+
     a = p.parse_args()
     if a.cmd == 'init-db':
         print(init_db())
@@ -164,6 +185,23 @@ def main() -> None:
         _print(data_quality_events(limit=a.limit, severity=a.severity))
     elif a.cmd == 'training-status':
         _print(training_status(a.asset, a.interval))
+    elif a.cmd == 'walk-forward':
+        _print(walk_forward_validate(
+            a.asset,
+            a.interval,
+            a.target,
+            feature_set=a.feature_set,
+            train_size=a.train_size,
+            test_size=a.test_size,
+            step_size=a.step_size,
+            gap_bars=a.gap_bars,
+            max_train_size=a.max_train_size,
+            expanding=a.expanding,
+            persist=not a.no_persist,
+            model_version=a.model_version,
+        ))
+    elif a.cmd == 'walk-forward-runs':
+        _print(recent_walk_forward_runs(a.asset, a.interval, a.target, a.limit))
 
 
 if __name__ == '__main__':

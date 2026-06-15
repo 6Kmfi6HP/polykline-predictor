@@ -7,11 +7,13 @@ from typing import Any, Callable
 
 from app.config import INTERVAL_MS, get_settings
 from app.features.build_feature_bar import build_and_store
-from app.models.registry import latest_model, sync_model_registry_from_artifacts
+from app.models.registry import latest_model, promote_active_model, sync_model_registry_from_artifacts
+from app.models.selection import GateConfig, gate_model_candidate
 from app.services.status import record_quality_event, record_worker_heartbeat
 from app.storage.db import connect, fetch_one
 from app.storage.migrations import init_db
 from app.training.train import train_direction_model, train_return_model
+from app.training.walk_forward import walk_forward_validate
 
 WORKER_NAME = 'trainer'
 LOCK_NAME = 'training-worker'
@@ -86,6 +88,21 @@ def _train_asset_interval(asset: str, interval: str, force: bool = False, parent
                 out = trainers[kind](asset, interval, int(horizon), settings.train_feature_set)
                 result.setdefault('trained_targets', []).append(out)
                 result['models_trained'] += 1
+                evaluation = _maybe_evaluate_and_promote(
+                    asset,
+                    interval,
+                    target,
+                    out.get('model_version'),
+                    settings.train_feature_set,
+                    parent_summary=parent_summary,
+                    rows=rows,
+                    target_index=target_index,
+                    target_total=total_targets,
+                )
+                if evaluation:
+                    result.setdefault('evaluations', []).append(evaluation)
+                    if evaluation.get('status') == 'error':
+                        result['errors'].append(str(evaluation.get('error') or f'{target}: walk_forward_error'))
                 _heartbeat_training(asset, interval, 'target_done', parent_summary, rows=rows, target=target, target_index=target_index, target_total=total_targets, models_trained=result['models_trained'])
             except Exception as exc:
                 msg = f'{target}: {type(exc).__name__}: {exc}'
@@ -112,6 +129,114 @@ def _heartbeat_training(asset: str, interval: str, phase: str, summary: dict[str
         details['errors_so_far'] = len(summary.get('errors') or [])
         details['completed_assets'] = {a: list(v.keys()) for a, v in (summary.get('assets') or {}).items() if isinstance(v, dict)}
     record_worker_heartbeat(WORKER_NAME, status='training', details=details)
+
+
+def _maybe_evaluate_and_promote(
+    asset: str,
+    interval: str,
+    target: str,
+    model_version: str | None,
+    feature_set: str,
+    *,
+    parent_summary: dict[str, Any] | None = None,
+    rows: int | None = None,
+    target_index: int | None = None,
+    target_total: int | None = None,
+) -> dict[str, Any] | None:
+    settings = get_settings()
+    if not settings.walk_forward_enabled:
+        return None
+    if not model_version:
+        msg = f'{target}: missing model_version for walk-forward gate'
+        record_quality_event('training_worker', msg, asset=asset, interval=interval)
+        return {'target': target, 'status': 'error', 'error': msg, 'promoted': False}
+
+    _heartbeat_training(
+        asset,
+        interval,
+        'walk_forward',
+        parent_summary,
+        rows=rows,
+        target=target,
+        target_index=target_index,
+        target_total=target_total,
+        model_version=model_version,
+    )
+    try:
+        run = walk_forward_validate(
+            asset,
+            interval,
+            target,
+            feature_set=feature_set,
+            train_size=settings.walk_forward_train_size,
+            test_size=settings.walk_forward_test_size,
+            step_size=settings.walk_forward_step_size,
+            gap_bars=settings.walk_forward_gap_bars,
+            max_train_size=settings.walk_forward_max_train_size,
+            expanding=settings.walk_forward_expanding,
+            persist=True,
+            model_version=model_version,
+        )
+    except Exception as exc:
+        msg = f'{target}: walk_forward: {type(exc).__name__}: {exc}'
+        record_quality_event('training_worker', msg, asset=asset, interval=interval)
+        _heartbeat_training(asset, interval, 'walk_forward_error', parent_summary, rows=rows, target=target, target_index=target_index, target_total=target_total, error=msg)
+        return {'target': target, 'status': 'error', 'error': msg, 'promoted': False}
+
+    fold_count = int(run.get('fold_count') or 0)
+    if fold_count < int(settings.walk_forward_min_folds):
+        reason = f'rejected: fold_count {fold_count} < min_folds {settings.walk_forward_min_folds}'
+        _heartbeat_training(asset, interval, 'gate_rejected', parent_summary, rows=rows, target=target, target_index=target_index, target_total=target_total, fold_count=fold_count, reason=reason)
+        return {
+            'target': target,
+            'status': 'rejected',
+            'promoted': False,
+            'run_id': run.get('run_id'),
+            'fold_count': fold_count,
+            'selection_reason': reason,
+        }
+
+    decision = gate_model_candidate(
+        target,
+        run.get('summary') or {},
+        run.get('baseline_metrics') or {},
+        GateConfig.from_settings(settings),
+    )
+    payload: dict[str, Any] = {
+        'target': target,
+        'status': decision['selection_status'],
+        'promoted': False,
+        'run_id': run.get('run_id'),
+        'fold_count': fold_count,
+        'selection_reason': decision['selection_reason'],
+        'checks': decision.get('checks') or [],
+    }
+    if not decision['passed']:
+        _heartbeat_training(asset, interval, 'gate_rejected', parent_summary, rows=rows, target=target, target_index=target_index, target_total=target_total, fold_count=fold_count, reason=decision['selection_reason'])
+        return payload
+
+    try:
+        active = promote_active_model(
+            asset,
+            interval,
+            target,
+            model_version,
+            feature_set,
+            selection_status=decision['selection_status'],
+            selection_reason=decision['selection_reason'],
+            metrics=run.get('summary') or {},
+            baseline_metrics=run.get('baseline_metrics') or {},
+        )
+    except Exception as exc:
+        msg = f'{target}: promote_active_model: {type(exc).__name__}: {exc}'
+        record_quality_event('training_worker', msg, asset=asset, interval=interval)
+        _heartbeat_training(asset, interval, 'promote_error', parent_summary, rows=rows, target=target, target_index=target_index, target_total=target_total, error=msg)
+        return {**payload, 'status': 'error', 'error': msg}
+
+    payload['promoted'] = True
+    payload['active_model_version'] = active.get('model_version') if active else model_version
+    _heartbeat_training(asset, interval, 'gate_promoted', parent_summary, rows=rows, target=target, target_index=target_index, target_total=target_total, fold_count=fold_count, model_version=model_version)
+    return payload
 
 
 def _joined_row_count(asset: str, interval: str) -> int:
