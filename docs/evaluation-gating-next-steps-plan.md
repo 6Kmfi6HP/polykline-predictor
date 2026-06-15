@@ -634,7 +634,8 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 
 1. ✅ 批量跑 feature_set walk-forward。
 2. ✅ 输出相对增益。
-3. 将 gating 默认候选 feature_set 从固定 `all` 改为“最近评估最优且通过 gate”。
+3. ✅ 新增只读 feature_set 推荐函数 / CLI / API，不自动修改 trainer 默认配置。
+4. 将 gating 默认候选 feature_set 从固定 `all` 改为“最近评估最优且通过 gate”。
 
 ## 6. 验收命令
 
@@ -1283,3 +1284,49 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 - `persist=true` 会为每个 feature_set 写入一条 `walk_forward_runs`，使用时需注意数据库增长。
 
 下一步建议：继续第 6 个提交的小步推进：基于最近 ablation 结果选择“候选 feature_set”，但暂不自动修改 trainer 默认；先新增读取最近 ablation / walk-forward 结果的推荐函数，输出每个 target 推荐 feature_set 和理由。
+
+## 21. 2026-06-15 执行记录：第 6 个提交 feature-set 只读推荐函数
+
+执行范围：继续推进“第 6 个提交：feature ablation”的第二小步，新增基于最近 `walk_forward_runs` 的 feature_set 只读推荐函数、CLI 和 API。本轮不写数据库、不修改 `.env`、不修改 trainer 默认 `train_feature_set`、不自动 promote active model，也不新增任何交易、下单、钱包、私钥或资金相关功能。
+
+完成内容：
+
+- 新增 `app/training/feature_set_recommendations.py`：
+  - 新增 `recommend_feature_sets(...)`，支持 `asset`、`interval`、`target`、`baseline_feature_set='kline_ta'`、`metric=None`、`limit=100`。
+  - 只读取 `status='ok'` 的 `walk_forward_runs`。
+  - 优先使用最近 `model_version` 带 `ablation` 标记的 run；没有 ablation run 时 fallback 到普通 walk-forward run。
+  - direction target 默认优先 `auc`，若不可用则使用 `accuracy`。
+  - return target 默认使用 `rmse`。
+  - `brier_score`、`mae`、`rmse` 按低越好计算，其余 metric 按高越好计算。
+  - 返回每个 asset / interval / target 的推荐 feature_set、指标方向、score、baseline score、相对 baseline 改善、source run、candidate runs 和 reason。
+  - baseline 缺失或目标 metric 缺失时返回结构化 `no_recommendation` / 缺失说明，而不是抛错。
+- 更新 `app/cli.py`：新增 `python -m app.cli feature-set-recommendations ...`。
+- 更新 `app/api/server.py`：新增 `GET /api/models/feature-set-recommendations`。
+- 新增 `tests/test_feature_set_recommendations.py`：覆盖 direction 默认 AUC、return 默认 RMSE、baseline 缺失、metric 缺失、低越好 / 高越好指标方向，以及只考虑 `status='ok'` run。
+- 更新推荐执行顺序：第 6 个提交中“只读推荐函数 / CLI / API”标记完成；“将 gating 默认候选 feature_set 从固定 `all` 改为最近评估最优且通过 gate”仍未执行。
+
+验证结果：
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest -q tests/test_feature_set_recommendations.py`：通过，`4 passed`。
+- 本地 compile/test：`uv run --with pytest -- python -m compileall app scripts tests && uv run --with pytest -- python -m pytest -q`：通过，当前全量测试通过。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api`：通过，`api` 已重建 / 重启。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过，当前全量测试通过。
+- `/api/health`：返回 `{"ok": true}`。
+- `/api/system/status`：返回 `ok=true`；counts 中 `walk_forward_runs=2`、`active_models=0`、`model_registry=499`、`predictions=664`、`training_runs=81`。
+- `/api/workers/status`：第一次摘要脚本把返回结构误按 list 解析失败；用兼容解析重跑后确认 `data-worker`、`predictor`、`trainer` 三个 worker heartbeat 均可见。
+- API smoke：`GET /api/models/feature-set-recommendations?asset=BTC&interval=5m&target=future_direction_1&limit=5`：通过，当前真实数据返回 `recommended_feature_set='kline_basic'`、`metric='auc'`、`source_run_id=2`；因为最近 run 中没有 `kline_ta` baseline feature_set，`baseline_score=null` 且 reason 明确说明 baseline 缺失。
+- CLI smoke：`docker compose exec -T api python -m app.cli feature-set-recommendations --asset BTC --interval 5m --target future_direction_1 --limit 5`：通过，输出与 API smoke 一致。
+- `docker compose ps`：四服务仍运行，`api` healthy。
+
+遗留风险：
+
+- 当前推荐函数只是只读建议，不代表 gate 已通过，不会自动改变 trainer 默认 feature_set。
+- 若最近 ablation run 缺少 `baseline_feature_set`，推荐仍会给出“当前最优可用 feature_set”，但 `improvement_vs_baseline` 为 `null` 并在 reason 中说明 baseline 缺失。
+- 真实 Docker 数据库目前只有少量 `walk_forward_runs`，且最近记录不是完整 ablation 持久化结果；后续应先持久化完整 ablation 后再把推荐用于 gating 候选选择。
+
+下一步建议：继续第 6 个提交最后一小步，但仍保持保守：先在 trainer / gating 接入前增加一个“候选 feature_set 决策纯函数”，只消费 `recommend_feature_sets(...)` 输出并要求 baseline 存在、improvement 为正、现有 gate 通过；测试稳定后再考虑把 trainer 默认候选从固定 `all` 改为该推荐结果。
