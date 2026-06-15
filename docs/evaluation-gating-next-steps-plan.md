@@ -592,6 +592,8 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 
 - 清理不会删除 active model artifact。
 - 清理前后 `/api/predictions/latest` 可正常工作。
+- 自动清理默认关闭；即使启用调度，默认仍为 dry-run。
+- 清理调度使用锁和 last-run marker，避免并发清理或短时间重复清理。
 
 ## 5. 推荐执行顺序
 
@@ -687,6 +689,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ 清理模型时始终保留 `active_models` 指向的 artifact，并额外保留每个 asset / interval / target 最近 K 个候选。
 5. ✅ predictions 清理保留每个 asset / interval 的最新一条，避免 cleanup 后 latest prediction 状态页直接空洞。
 6. ✅ 新增 synthetic tests 覆盖 dry-run/apply、最新 prediction 保留、active model artifact 保留和 stale candidate artifact 删除。
+
+### 第 13 个提交：retention maintenance 调度（✅ 已完成，2026-06-16）
+
+1. ✅ 新增 `app/services/maintenance.py`，将 retention cleanup 包装为默认关闭、可调度、带锁的 maintenance step。
+2. ✅ 新增 `POLYKLINE_RETENTION_ENABLED=0`、`POLYKLINE_RETENTION_APPLY=0`、`POLYKLINE_RETENTION_INTERVAL_SECONDS=86400`、`POLYKLINE_RETENTION_LOCK_TTL_SECONDS=3600`。
+3. ✅ `data-worker` 每轮结束附带 retention 调度摘要；默认返回 `disabled/skipped`，不改变现有采集行为。
+4. ✅ 使用 `job_locks` 同时记录 live lock 与 last-run marker，避免并发清理和短时间重复清理。
+5. ✅ retention 调度异常只记录 `data_quality_events` 并返回 maintenance error，不破坏 data-worker flow。
+6. ✅ 新增 tests 覆盖 disabled、dry-run、interval skip、lock、异常记录和 data-worker integration。
 
 ## 6. 验收命令
 
@@ -1827,4 +1838,58 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 ### 下一步
 
 继续 G3 的可选自动化部分：增加默认关闭的 maintenance/data-worker 周期调度与锁，或转入 CLOB aggregation 纯函数实现。若启用 retention apply，必须先确认 `active_models` 已有有效 champion row，避免只保留 recent candidates 而没有 champion 保护。
+
+## 31. 2026-06-16 执行记录：retention maintenance 调度
+
+执行范围：完成 P2-B / Task G3 的可选自动化部分。新增默认关闭的 maintenance 调度、dry-run / apply 双开关和锁保护，并接入 data-worker 每轮 summary；默认部署不执行 live delete，不修改训练、预测、采集算法，不涉及交易、钱包、私钥或资金路径。
+
+### 完成内容
+
+- 新增 `app/services/maintenance.py`：
+  - 新增 `maybe_run_retention_cleanup(...)`，把 `cleanup_retention(...)` 包装为可调度 maintenance step。
+  - 默认需要 `POLYKLINE_RETENTION_ENABLED=1` 才会运行；即使启用，仍需要 `POLYKLINE_RETENTION_APPLY=1` 才会真实删除，否则只 dry-run。
+  - 使用 `job_locks` 中的 `retention-cleanup` 作为 live lock，避免并发清理。
+  - 使用 `job_locks` 中的 `retention-cleanup:last-run` 记录最近尝试时间，配合 `POLYKLINE_RETENTION_INTERVAL_SECONDS` 避免短时间重复清理。
+  - 清理异常会写入 `data_quality_events`，返回 `status='error'`，不会向 data-worker 抛出。
+- 更新 `app/config.py` 与 `.env.example`：
+  - 新增 `POLYKLINE_RETENTION_ENABLED=0`。
+  - 新增 `POLYKLINE_RETENTION_APPLY=0`。
+  - 新增 `POLYKLINE_RETENTION_INTERVAL_SECONDS=86400`。
+  - 新增 `POLYKLINE_RETENTION_LOCK_TTL_SECONDS=3600`。
+- 更新 `app/services/data_worker.py`：
+  - 每轮采集 / feature build 后调用 `maybe_run_retention_cleanup()`。
+  - maintenance 结果写入 `summary['retention']`。
+  - retention skipped / locked / error 不加入 data-worker `errors`，不影响采集与 feature build 状态。
+- 新增 `tests/test_retention_maintenance.py`：
+  - 覆盖默认关闭时跳过。
+  - 覆盖 enabled + due 时执行 dry-run 并标记 last-run。
+  - 覆盖 interval 未到时跳过。
+  - 覆盖 live lock 存在时跳过。
+  - 覆盖 cleanup 异常记录 `data_quality_events` 但不抛出。
+  - 覆盖 data-worker summary 包含 retention 结果且不标记 worker error。
+- 更新推荐执行顺序：新增第 13 个提交，并标记 retention maintenance 调度完成。
+
+### 验证结果
+
+- 本地窄测试：`uv run --with pytest -- python -m pytest -q tests/test_retention_maintenance.py tests/test_retention.py`：通过。
+- 本地 compile：`uv run --with pytest -- python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest -- python -m pytest -q`：通过。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api data-worker`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api data-worker`：通过。
+- Docker：`docker compose exec -T api python -m app.storage.migrations`：通过，输出 `data/app.db`。
+- Docker：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过。
+- `/api/health`：api recreate 初期曾出现一次 connection reset；服务启动完成后重试返回 `{"ok":true}`。
+- `/api/system/status` summary：`ok=True`；counts 中 `walk_forward_runs=7`、`model_registry=739`、`predictions=895`、`training_runs=121`、`data_quality_events=25`；`data-worker`、`predictor`、`trainer` health 均为 `ok`。
+- `/api/workers/health`：返回 `ok=true`，三个 worker 均 healthy。
+- Docker：`docker compose ps`：`api`、`data-worker`、`predictor`、`trainer` 均为 `healthy`。
+- CLI dry-run smoke：`docker compose exec -T api python -m app.cli retention-cleanup --prediction-days 30 --orderbook-days 7 --data-quality-days 30 --data-quality-max-rows 1000 --model-keep-recent 3`：通过，`dry_run=true`；`predictions` / `orderbook` / `data_quality_events` matched 均为 0；`model_registry` matched 595 但 deleted 为 0。
+- Maintenance default smoke：容器内确认 `retention_enabled=False`、`retention_apply=False`，`maybe_run_retention_cleanup()` 返回 `status='skipped'`、`reason='disabled'`。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m` 返回 `data_status='ok'`。
+
+### 下一步
+
+P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：先基于 `docs/clob-aggregation-design.md` 新增无数据库副作用的聚合模块和 synthetic no-leakage tests，再考虑离线 CLI 与 feature-set registry。若后续启用 retention apply，必须同时显式设置 `POLYKLINE_RETENTION_ENABLED=1` 和 `POLYKLINE_RETENTION_APPLY=1`，并先确认 `active_models` 已有有效 champion row。
 

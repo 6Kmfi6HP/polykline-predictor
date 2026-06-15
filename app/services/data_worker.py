@@ -10,6 +10,7 @@ from app.collectors.polymarket_clob import PolymarketClobCollector
 from app.collectors.polymarket_gamma import PolymarketGammaCollector
 from app.config import INTERVAL_MS, get_settings
 from app.features.build_feature_bar import build_and_store
+from app.services.maintenance import maybe_run_retention_cleanup
 from app.services.status import record_quality_event, record_worker_heartbeat
 from app.storage.migrations import init_db
 
@@ -59,6 +60,7 @@ def run_once(backfill: bool = False, collect_polymarket: bool = True, collect_cl
                 _record_error(summary, 'feature_builder', asset, interval, exc)
             step['key'] = key
 
+    summary['retention'] = maybe_run_retention_cleanup()
     summary['elapsed_seconds'] = round(time.time() - started, 3)
     status = 'partial' if summary['errors'] else 'ok'
     record_worker_heartbeat(WORKER_NAME, status=status, details=summary, error='; '.join(summary['errors'][:3]) if summary['errors'] else None)
