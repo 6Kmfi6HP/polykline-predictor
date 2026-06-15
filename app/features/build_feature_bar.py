@@ -30,22 +30,33 @@ def _pm(f: pd.DataFrame, asset: str, interval: str) -> pd.DataFrame:
     horizon_minutes = int(interval_ms / 60_000)
     slots = pd.DataFrame(fetch_all('SELECT * FROM polymarket_slots WHERE asset=? AND horizon_minutes=? ORDER BY slot_ts', (asset, horizon_minutes)))
     if not slots.empty:
-        slots['slot_ms'] = slots['slot_ts'].astype('int64') * 1000
+        slots['slot_ts'] = pd.to_numeric(slots['slot_ts'], errors='coerce')
+        observed_ts = pd.to_numeric(slots['created_at'], errors='coerce') if 'created_at' in slots else pd.Series(np.nan, index=slots.index)
+        slots['observed_ts'] = observed_ts.fillna(slots['slot_ts'])
+        slots = slots.dropna(subset=['slot_ts', 'observed_ts'])
+        slots['observed_ms'] = slots['observed_ts'].astype('int64') * 1000
         left = pd.DataFrame({'bar_open_time': out['bar_open_time'], 'bar_close': out['bar_open_time'] + interval_ms}).sort_values('bar_close')
-        m = pd.merge_asof(left, slots.sort_values('slot_ms'), left_on='bar_close', right_on='slot_ms', direction='nearest', tolerance=interval_ms).set_index('bar_open_time')
+        m = pd.merge_asof(left, slots.sort_values('observed_ms'), left_on='bar_close', right_on='observed_ms', direction='backward', tolerance=interval_ms).set_index('bar_open_time')
+        valid = m.get('slot_ts').notna() & (m.get('slot_ts') >= (m.get('bar_close') / 1000))
         out = out.set_index('bar_open_time')
-        out['pm_up_prob'] = m.get('up_price'); out['pm_down_prob'] = m.get('down_price'); out['pm_prob_edge'] = out['pm_up_prob'] - 0.5
-        out['pm_liquidity'] = m.get('liquidity'); out['pm_volume'] = m.get('volume'); out['slot_age_seconds'] = (out.index / 1000 - m.get('slot_ts')).abs(); out['minutes_to_slot_close'] = (m.get('slot_ts') - out.index / 1000) / 60
+        out['pm_up_prob'] = m.get('up_price').where(valid); out['pm_down_prob'] = m.get('down_price').where(valid); out['pm_prob_edge'] = out['pm_up_prob'] - 0.5
+        out['pm_liquidity'] = m.get('liquidity').where(valid); out['pm_volume'] = m.get('volume').where(valid); out['slot_age_seconds'] = ((m.get('bar_close') / 1000) - m.get('observed_ts')).where(valid); out['minutes_to_slot_close'] = ((m.get('slot_ts') - (m.get('bar_close') / 1000)) / 60).where(valid)
         out = out.reset_index(); out['pm_prob_change_30s'] = out['pm_up_prob'].diff(); out['pm_prob_change_60s'] = out['pm_up_prob'].diff()
     books = pd.DataFrame(fetch_all('SELECT * FROM polymarket_orderbook_snapshots WHERE asset=? AND COALESCE(horizon_minutes, ?) = ? ORDER BY ts', (asset, horizon_minutes, horizon_minutes)))
     if not books.empty:
-        books['bar_open_time'] = ((books['ts'].astype('int64') * 1000) // interval_ms) * interval_ms
-        g = books.groupby('bar_open_time', as_index=False).tail(1)
         rename = {'spread':'pm_spread','midpoint':'pm_midpoint','bid_depth_1':'pm_depth_bid_1','ask_depth_1':'pm_depth_ask_1','bid_depth_5':'pm_depth_bid_5','ask_depth_5':'pm_depth_ask_5','imbalance':'pm_depth_imbalance'}
-        out = out.merge(g[['bar_open_time'] + list(rename)].rename(columns=rename), on='bar_open_time', how='left', suffixes=('', '_book'))
-        for c in rename.values():
-            bc = c + '_book'
-            if bc in out: out[c] = out[c].combine_first(out[bc]); out = out.drop(columns=[bc])
+        books['source_ms'] = pd.to_numeric(books['ts'], errors='coerce') * 1000
+        books = books.dropna(subset=['source_ms'])
+        books['source_ms'] = books['source_ms'].astype('int64')
+        left = pd.DataFrame({'bar_open_time': out['bar_open_time'], 'bar_close': out['bar_open_time'] + interval_ms}).sort_values('bar_close')
+        m = pd.merge_asof(left, books.sort_values('source_ms'), left_on='bar_close', right_on='source_ms', direction='backward', tolerance=interval_ms).set_index('bar_open_time')
+        valid = m.get('source_ms').notna()
+        if 'slot_ts' in m:
+            valid = valid & (m.get('slot_ts').isna() | (m.get('slot_ts') >= (m.get('bar_close') / 1000)))
+        out = out.set_index('bar_open_time')
+        for raw, c in rename.items():
+            out[c] = m.get(raw).where(valid).combine_first(out[c])
+        out = out.reset_index()
     return out
 
 
