@@ -630,7 +630,7 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 3. ✅ 保存 feature importance 和 validation curve。
 4. ✅ API 展示 top feature importance。
 
-### 第 6 个提交：feature ablation（进行中，已完成手动 CLI/API 批量 walk-forward，2026-06-15）
+### 第 6 个提交：feature ablation（进行中，已完成手动 ablation、只读推荐与交接准备，2026-06-15）
 
 1. ✅ 批量跑 feature_set walk-forward。
 2. ✅ 输出相对增益。
@@ -1330,3 +1330,76 @@ curl -fsS 'http://localhost:8088/api/models/active?asset=BTC&interval=5m'
 - 真实 Docker 数据库目前只有少量 `walk_forward_runs`，且最近记录不是完整 ablation 持久化结果；后续应先持久化完整 ablation 后再把推荐用于 gating 候选选择。
 
 下一步建议：继续第 6 个提交最后一小步，但仍保持保守：先在 trainer / gating 接入前增加一个“候选 feature_set 决策纯函数”，只消费 `recommend_feature_sets(...)` 输出并要求 baseline 存在、improvement 为正、现有 gate 通过；测试稳定后再考虑把 trainer 默认候选从固定 `all` 改为该推荐结果。
+
+## 22. 2026-06-15 执行记录：上下文分析与交接准备
+
+执行范围：本轮只做上下文梳理、任务状态标记和交接提示词沉淀，未修改训练、预测、评估、数据库 schema、Docker 配置或交易相关逻辑。
+
+### 当前工作流摘要
+
+1. 数据层：`data-worker` 采集 Binance K 线、Binance futures sentiment、Polymarket Gamma/CLOB public market data，并写入 SQLite。
+2. 特征层：`app/features/build_feature_bar.py` 生成 `feature_bars`，Polymarket 观测特征已按 `observed_ts <= bar_close_time` backward 对齐，避免未来数据泄漏。
+3. 训练层：`app/training/train.py` 使用 ordered split，LightGBM 已支持 validation eval_set、early stopping、`n_jobs`、`best_iteration`、`evals_result`、feature importance。
+4. 评估层：`app/training/walk_forward.py` 支持 walk-forward 持久化、baseline metrics、feature_set ablation、相对 baseline feature_set 增益和 fold signature。
+5. 推荐层：`app/training/feature_set_recommendations.py` 已能只读最近 `walk_forward_runs`，按 asset / interval / target 推荐 feature_set，但不会写数据库或修改 trainer 默认配置。
+6. gating 层：`app/models/selection.py` 已有 gate 纯函数；`training_worker` 可选执行训练后 walk-forward 并在 gate 通过时 promote active model，但默认 `POLYKLINE_WALK_FORWARD_ENABLED=0`。
+7. 推理层：`app/inference/predictor.py` 已 active-first；无 active model 或 artifact 不可用时 fallback 到 latest / Polymarket-only，不中断预测。
+8. API / CLI：已有 walk-forward、walk-forward ablation、feature importance、feature-set recommendations 等查询入口。
+
+### 当前任务状态
+
+- 第 1 个提交：计划与 schema，✅ 已完成。
+- 第 2 个提交：walk-forward 持久化，✅ 已完成。
+- 第 3 个提交：baseline + gating + active-first，✅ 已完成。
+- 第 4 个提交：防泄漏修复，✅ 已完成。
+- 第 5 个提交：LightGBM 训练增强，✅ 已完成。
+- 第 6 个提交：feature ablation，进行中。
+  - ✅ 手动 CLI/API 批量 feature_set walk-forward。
+  - ✅ 相对 baseline feature_set 增益与 best_by_metric。
+  - ✅ fold signature。
+  - ✅ 只读 feature_set 推荐函数 / CLI / API。
+  - ⏳ 剩余：将 gating 默认候选 feature_set 从固定 `all` 改为“最近评估最优且通过 gate”。
+
+### 推荐下一步拆分
+
+下一步仍不要直接改 trainer 默认 `train_feature_set`。建议先做一个纯函数层：
+
+1. 新增候选决策函数，例如 `select_gate_candidate_feature_set(...)` 或 `resolve_feature_set_candidate(...)`。
+2. 输入只使用 `recommend_feature_sets(...)` 的输出和现有 gate / baseline 信息。
+3. 保守规则：baseline 必须存在，`improvement_vs_baseline` 必须为正，推荐 metric 必须可用，推荐来源优先 ablation run，必要时再要求对应模型通过 `gate_model_candidate(...)`。
+4. 输出结构化结果：`selected_feature_set`、`status`、`reason`、`recommendation`、`gate_status`。
+5. 本小步仍不修改 `.env`、不写数据库、不自动 promote、不改变 trainer 默认配置。
+6. 测试稳定后，下一轮再把 trainer 的候选 feature_set 从固定 `all` 接到该决策函数。
+
+### 交接提示词
+
+```text
+你是一个 coding agent。请在服务器项目 `/home/dev/polykline-predictor` 内工作，必须使用 `coding-tools-mcp` 访问和修改项目。开始前先读取根目录 `AGENTS.md`，然后执行 `git status --short`、`git log --oneline -10`，再读取 `docs/evaluation-gating-next-steps-plan.md`。
+
+项目是 research-first 的短周期 crypto K-line prediction 系统，禁止新增自动下单、钱包、私钥、资金相关功能。保持 ordered / walk-forward，不使用随机 split。
+
+当前状态：最近功能提交是 `930a366 feat: recommend feature sets from ablation results`。第 1-5 个提交已完成；第 6 个提交 feature ablation 进行中，已完成手动 ablation、relative gains、fold signature、只读 feature_set 推荐函数 / CLI / API。当前剩余任务是：把 gating 默认候选 feature_set 从固定 `all` 改为“最近评估最优且通过 gate”，但不要一步到位改 trainer 默认配置。
+
+本轮建议范围：先新增一个纯函数候选决策层，例如 `select_gate_candidate_feature_set(...)` 或 `resolve_feature_set_candidate(...)`。该函数只消费 `recommend_feature_sets(...)` 输出和现有 gate / baseline 信息，返回结构化结果，不写 DB、不改 `.env`、不自动 promote、不修改 trainer 默认 `train_feature_set`。保守规则：baseline_score 必须存在，improvement_vs_baseline 必须为正，推荐 metric 必须可用，推荐来源优先 ablation run；必要时结合 `gate_model_candidate(...)`。
+
+优先读取这些文件：
+- `app/training/feature_set_recommendations.py`
+- `app/training/walk_forward.py`
+- `app/models/selection.py`
+- `app/services/training_worker.py`
+- `app/cli.py`
+- `app/api/server.py`
+- `tests/test_feature_set_recommendations.py`
+- `docs/evaluation-gating-next-steps-plan.md`
+
+添加测试：覆盖 baseline 存在且 improvement 为正时选择推荐 feature_set；baseline 缺失时拒绝；improvement 非正时拒绝；metric 缺失时拒绝；direction 高越好和 return 低越好都要覆盖。保持每个新文件不超过 250 LOC。
+
+验证：先跑本地窄测试，再跑 `uv run --with pytest -- python -m compileall app scripts tests` 和 `uv run --with pytest -- python -m pytest -q`。若生成未跟踪 `uv.lock`，删除。Docker 验证至少执行 `docker compose config --quiet`、rebuild 受影响服务、容器内 migrations / compileall / pytest、`/api/health`、`/api/system/status`、`/api/workers/status`，并 smoke 相关 CLI/API。提交时排除开始前已存在的 AGENTS 文件改动。
+```
+
+### 本轮验证
+
+- 已读取根目录 `AGENTS.md`。
+- `git status --short`：存在既有 `AGENTS.md` 修改和多个未跟踪子目录 `AGENTS.md`；本轮不纳入提交。
+- `git log --oneline -10`：确认 `930a366 feat: recommend feature sets from ablation results` 为当前最新功能提交。
+- 本轮只修改文档，无代码路径变化。
