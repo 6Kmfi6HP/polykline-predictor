@@ -717,6 +717,34 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 5. ✅ CLI 输出 JSON，包含 `dry_run=true` 与 `writes=false`；不写数据库、不改 schema、不接入 feature table。
 6. ✅ 新增 tests 覆盖预览读取、future snapshot exclusion、include-null、snapshot normalization、no-bars 状态。
 
+### 第 16 个提交：CLOB aggregation 持久化 schema（✅ 已完成，2026-06-16）
+
+1. ✅ 新增 `polymarket_clob_aggregates` schema，用于保存离线聚合后的 CLOB 特征 JSON。
+2. ✅ 新增 runtime migration，老数据库可重复补齐新表。
+3. ✅ 新增唯一键 `(asset, interval, horizon_minutes, token_id, feature_cutoff_ms)`，避免重复 materialize。
+4. ✅ 新增按 asset / interval / cutoff 与 slot / token / cutoff 查询的索引。
+5. ✅ 新增 migration 幂等性和唯一键测试。
+
+### 第 17 个提交：CLOB aggregation materialize CLI（✅ 已完成，2026-06-16）
+
+1. ✅ 新增 `app/features/clob_aggregation_store.py`，将现有 snapshots 聚合为可持久化 rows。
+2. ✅ 新增 `python -m app.cli clob-aggregate-materialize --asset BTC --interval 5m`。
+3. ✅ 默认 dry-run；只有显式 `--apply` 才 upsert 到 `polymarket_clob_aggregates`。
+4. ✅ 按 `(slot_ts, token_id)` 分组，避免混合不同 slot / token 的 orderbook 特征。
+5. ✅ 只使用 `ts <= feature_cutoff_ms` 且 slot 未关闭的 snapshots。
+6. ✅ 新增 tests 覆盖 dry-run、apply/upsert、token 分组、closed-slot exclusion 和 no-bars 状态。
+
+### 第 18 个提交：CLOB aggregate 可观测性（✅ 已完成，2026-06-16）
+
+1. ✅ 将 `polymarket_clob_aggregates` 纳入 `table_counts()` / `/api/system/status` counts。
+2. ✅ 新增测试确认 materialize apply 后 counts 能看到 aggregate rows。
+
+### 第 19 个提交：CLOB aggregate retention（✅ 已完成，2026-06-16）
+
+1. ✅ 将 `polymarket_clob_aggregates` 纳入 retention cleanup。
+2. ✅ 沿用 orderbook retention 天数，按 `feature_cutoff_ms` 清理历史 aggregates。
+3. ✅ dry-run / apply tests 覆盖 aggregate rows，不影响 predictions 和模型 artifact retention 规则。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -2012,4 +2040,64 @@ P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：�
 ### 下一步
 
 继续 CLOB aggregation 的第三小步：新增默认关闭的 aggregate storage design implementation plan，或直接新增 `polymarket_clob_aggregates` schema + migrations + dry-run/apply CLI。建议先做 schema 计划和 migration tests，保持不接入 trainer 默认 feature_set，避免未经 ablation 的 CLOB aggregate 特征进入训练默认路径。
+
+## 34. 2026-06-16 执行记录：CLOB aggregation 持久化与 materialize CLI
+
+执行范围：完成 CLOB aggregation 的第三阶段落地。新增 aggregate 持久化 schema、默认 dry-run 的 materialize CLI、counts 可观测性与 retention 清理覆盖；未接入 `feature_bars`，未新增默认训练 feature_set，未接入 trainer / predictor 主路径，未新增 WebSocket ingestion，不涉及交易、钱包、私钥、下单或资金路径。
+
+### 完成内容
+
+- 提交 `ed8c01c feat: add clob aggregate storage schema`：
+  - 新增 `polymarket_clob_aggregates` 表与 runtime migration。
+  - 表按 `asset, interval, horizon_minutes, token_id, feature_cutoff_ms` 做唯一约束。
+  - 新增 `idx_pm_clob_aggregates_asset_interval_cutoff` 与 `idx_pm_clob_aggregates_slot_token_cutoff`。
+  - 新增 schema migration 幂等性与唯一键测试。
+- 提交 `c28a4b7 feat: materialize clob aggregate rows`：
+  - 新增 `app/features/clob_aggregation_store.py`。
+  - 新增 `python -m app.cli clob-aggregate-materialize --asset BTC --interval 5m`。
+  - 默认 dry-run；显式 `--apply` 时才写入 `polymarket_clob_aggregates`。
+  - 使用 K 线 `open_time + interval_ms` 作为 `feature_cutoff_ms`。
+  - 按 `(slot_ts, token_id)` 分组 snapshots，并复用 `aggregate_clob_features(...)` 生成 `features_json`。
+- 提交 `ee874b2 feat: expose clob aggregate counts`：
+  - `table_counts()` 和 `/api/system/status` counts 纳入 `polymarket_clob_aggregates`。
+  - 新增 counts 测试，确认 apply 后 aggregate row 可观测。
+- 提交 `f3cc6a4 feat: retain clob aggregate storage`：
+  - retention cleanup 纳入 `polymarket_clob_aggregates`。
+  - 沿用 orderbook retention 天数，按 `feature_cutoff_ms` 清理。
+  - 新增 dry-run / apply 测试覆盖 aggregate rows。
+
+### 验证结果
+
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_storage.py`：通过。
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_clob_aggregation_store.py tests/test_clob_aggregation_preview.py tests/test_storage.py`：通过。
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_clob_aggregation_store.py`：通过。
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_retention.py tests/test_clob_aggregation_store.py`：通过。
+- 本地全量测试：`uv run --with pytest python -m pytest -q`：通过。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+- Docker：`docker compose config --quiet`：通过。
+- Docker：`docker compose build api data-worker`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate api`：通过。
+- Docker：`docker compose up -d --no-deps --force-recreate data-worker`：通过。
+- Docker：`docker compose exec -T api python -m app.storage.migrations --db data/app.db`：通过，输出 `data/app.db`。
+- Docker：受影响模块 `py_compile`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q tests/test_clob_aggregation_store.py tests/test_retention.py tests/test_storage.py`：通过。
+- Docker：`docker compose exec -T api python -m pytest -q`：通过。
+- Docker dry-run smoke：`python -m app.cli clob-aggregate-materialize --asset BTC --interval 5m --limit-bars 1 --snapshot-limit 20`：通过，返回 `dry_run=true`、`writes=false`、`aggregate_row_count=5`、`written=0`。
+- Docker function smoke：`materialize_clob_aggregates('BTC','5m',limit_bars=2,snapshot_limit=200)`：通过，返回 `status='ok'`、`aggregate_row_count=10`、`snapshot_count=200`、`written=0`。
+- `/api/health`：返回 `{"ok":true}`。
+- `/api/system/status`：返回 `ok=true`；counts 中可见 `polymarket_clob_aggregates=0`，三类 worker health 均为 `ok`。
+- `/api/workers/health`：返回 `ok=true`，`data-worker`、`trainer`、`predictor` 均 healthy。
+- `docker compose ps`：`api`、`data-worker`、`predictor`、`trainer` 均为 `healthy`。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m` 返回 `data_status='ok'`。
+
+### 遗留风险
+
+- 当前 `polymarket_clob_aggregates` 只作为离线 materialize 目标，不会自动进入 `feature_bars` 或 trainer feature_set。
+- CLI 默认 dry-run；真实写入需要显式 `--apply`。
+- aggregate rows 以 `features_json` 保存，后续若接入训练，应先实现读取 / flatten 逻辑和 no-leakage synthetic tests。
+- 当前没有自动调度 materialize；避免在未经 ablation 验证前增加 data-worker 写入压力。
+
+### 下一步
+
+继续保守推进：新增默认关闭的 CLOB aggregate materialize maintenance 调度，或先实现只读读取 / flatten 模块并新增 `kline_pm_clob_agg` 候选 feature_set。建议先做读取 / flatten 和 synthetic tests，再跑 ablation；在确认增益前不要接入 trainer 默认 feature_set。
 
