@@ -142,7 +142,7 @@ class Settings:
     ablation_interval_seconds: int = _int_env('POLYKLINE_ABLATION_INTERVAL_SECONDS', '86400')
     ablation_feature_sets: list[str] = field(default_factory=lambda: _csv_text_env(
         'POLYKLINE_ABLATION_FEATURE_SETS',
-        'kline_ta,kline_pm_prob,kline_pm_orderbook,kline_futures,all',
+        'kline_ta,kline_pm_prob,kline_pm_orderbook,kline_pm_clob_agg,kline_futures,all',
     ))
     ablation_targets: list[str] = field(default_factory=lambda: _csv_text_env('POLYKLINE_ABLATION_TARGETS', ''))
     ablation_baseline_feature_set: str = os.getenv('POLYKLINE_ABLATION_BASELINE_FEATURE_SET', 'kline_ta')

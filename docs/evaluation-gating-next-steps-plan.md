@@ -745,6 +745,14 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 2. ✅ 沿用 orderbook retention 天数，按 `feature_cutoff_ms` 清理历史 aggregates。
 3. ✅ dry-run / apply tests 覆盖 aggregate rows，不影响 predictions 和模型 artifact retention 规则。
 
+### 第 20 个提交：CLOB aggregate feature-set 接入（✅ 已完成，2026-06-16）
+
+1. ✅ 新增只读 persisted CLOB aggregate flatten reader。
+2. ✅ `feature_bars` schema / runtime migration 增加 `pm_clob_agg_` 特征列。
+3. ✅ `build_and_store()` 将已持久化 aggregate rows 合并进 feature bars。
+4. ✅ 新增 `kline_pm_clob_agg` 候选 feature_set，并纳入默认 ablation 候选列表。
+5. ✅ 保持 `all` feature_set 不包含 CLOB aggregates，避免未经 ablation 验证的特征进入默认训练路径。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -2100,4 +2108,52 @@ P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：�
 ### 下一步
 
 继续保守推进：新增默认关闭的 CLOB aggregate materialize maintenance 调度，或先实现只读读取 / flatten 模块并新增 `kline_pm_clob_agg` 候选 feature_set。建议先做读取 / flatten 和 synthetic tests，再跑 ablation；在确认增益前不要接入 trainer 默认 feature_set。
+## 35. 2026-06-16 执行记录：CLOB aggregate feature-set 接入
+
+执行范围：完成 CLOB aggregate 的第四阶段保守接入。新增只读 flatten reader，将已 materialize 的 `polymarket_clob_aggregates.features_json` 合并进 `feature_bars`，并新增 `kline_pm_clob_agg` 候选 feature_set；未改变 `all` feature_set，未接入 trainer 默认路径，未新增 WebSocket ingestion，不涉及交易或资金路径。
+
+### 完成内容
+
+- 新增 `app/features/clob_aggregate_features.py`：
+  - 定义 `CLOB_AGG_FEATURE_COLUMNS`，覆盖 `pm_clob_agg_source_lag_ms` 与 5s / 15s / 60s 聚合窗口特征。
+  - 新增 `load_clob_aggregate_features(asset, interval)`，按 bar 读取持久化 aggregate rows。
+  - 对同一 bar 的多 token rows 选择 source snapshot count、non-null feature count、source end timestamp、id 最强的一行。
+  - 过滤 `feature_cutoff_ms > bar_open_time + interval_ms` 的 rows，保持 no-leakage 语义。
+- 更新 `feature_bars` schema 和 runtime migration：
+  - 新增所有 `pm_clob_agg_` 列。
+  - 老数据库通过 `ALTER TABLE feature_bars ADD COLUMN ... REAL` 幂等补齐。
+- 更新 `app/features/build_feature_bar.py`：
+  - 在 Polymarket / futures / time 特征流程中插入 `_clob_aggregates(...)`。
+  - 只合并已经 materialize 的 persisted aggregates；没有 aggregate rows 时列保持 null。
+- 更新 `app/training/build_dataset.py`：
+  - 新增 `kline_pm_clob_agg = KLINE_TA + PM_CLOB_AGG + TIME`。
+  - 保持 `all = KLINE_TA + PM_ORDERBOOK + FUTURES + TIME` 不变。
+- 更新 `app/training/walk_forward.py`、`app/config.py`、`.env.example`：
+  - 默认 ablation 候选列表加入 `kline_pm_clob_agg`。
+  - ablation 仍默认关闭。
+- 新增 `tests/test_clob_aggregate_features.py`：
+  - 覆盖 feature_set registry。
+  - 覆盖 persisted aggregate flatten 与未来 cutoff 过滤。
+  - 覆盖 `build_and_store()` 写入 `pm_clob_agg_` feature columns。
+  - 覆盖 legacy `feature_bars` migration columns。
+- 更新推荐执行顺序：新增第 20 个提交，并标记 CLOB aggregate feature-set 接入完成。
+
+### 验证结果
+
+- TDD 失败确认：`uv run --with pytest python -m pytest -q tests/test_clob_aggregate_features.py` 初次失败，原因是 `app.features.clob_aggregate_features` 尚不存在。
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_clob_aggregate_features.py`：通过，`4 passed`。
+- 本地相关测试：`uv run --with pytest python -m pytest -q tests/test_clob_aggregate_features.py tests/test_clob_aggregation_store.py tests/test_storage.py tests/test_walk_forward_ablation.py tests/test_training_worker_ablation.py`：通过，`20 passed`。
+- 本地 compile：`uv run --with pytest python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest python -m pytest -q`：通过，`88 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+
+### 遗留风险
+
+- 需要先执行 `python -m app.cli clob-aggregate-materialize --apply` 才会有 persisted aggregate rows 进入 `feature_bars`；默认不会自动写入 aggregates。
+- `kline_pm_clob_agg` 只是 ablation 候选；`all` 和 trainer 默认配置未接入该特征。
+- 多 token flatten 当前选择最强可见 aggregate row，不展开 up/down token 双侧特征；如后续要细分 side，需要新增 token side mapping 和独立 feature names。
+
+### 下一步
+
+继续保守推进：新增默认关闭的 CLOB aggregate materialize maintenance 调度，让 data-worker 可选地按间隔执行 dry-run/apply materialize；默认关闭，失败只记录 quality event，不影响常规数据采集、训练或预测。
 

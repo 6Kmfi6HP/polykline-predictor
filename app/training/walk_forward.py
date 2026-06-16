@@ -11,7 +11,7 @@ from app.training.evaluate import evaluate_classifier, evaluate_regressor
 from app.training.train import LGBMClassifier, LGBMRegressor, _prob_up
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 
-DEFAULT_ABLATION_FEATURE_SETS = ('kline_basic', 'kline_ta', 'kline_pm_prob', 'kline_pm_orderbook', 'kline_futures', 'all')
+DEFAULT_ABLATION_FEATURE_SETS = ('kline_basic', 'kline_ta', 'kline_pm_prob', 'kline_pm_orderbook', 'kline_pm_clob_agg', 'kline_futures', 'all')
 LOWER_IS_BETTER_METRICS = {'brier_score', 'mae', 'rmse'}
 
 

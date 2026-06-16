@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pandas as pd
+from app.features.clob_aggregate_features import CLOB_AGG_FEATURE_COLUMNS
 from app.storage.db import fetch_all
 
 KLINE_BASIC = ['ret_1','ret_3','ret_5','ret_10','high_low_range','close_position_in_range','volume_zscore']
@@ -8,8 +9,9 @@ KLINE_TA = KLINE_BASIC + ['volatility_5','volatility_20','rsi_14','macd_hist','e
 PM_PROB = ['pm_up_prob','pm_down_prob','pm_prob_edge','pm_prob_change_30s','pm_prob_change_60s','pm_liquidity','pm_volume','slot_age_seconds','minutes_to_slot_close']
 PM_ORDERBOOK = PM_PROB + ['pm_spread','pm_midpoint','pm_depth_bid_1','pm_depth_ask_1','pm_depth_bid_5','pm_depth_ask_5','pm_depth_imbalance']
 FUTURES = ['futures_open_interest','futures_oi_change','top_long_short_ratio','funding_rate']
+PM_CLOB_AGG = list(CLOB_AGG_FEATURE_COLUMNS)
 TIME = ['hour_of_day','day_of_week','is_weekend','is_asia_session','is_eu_session','is_us_session']
-FEATURE_SETS = {'kline_basic': KLINE_BASIC+TIME, 'kline_ta': KLINE_TA+TIME, 'kline_pm_prob': KLINE_TA+PM_PROB+TIME, 'kline_pm_orderbook': KLINE_TA+PM_ORDERBOOK+TIME, 'kline_futures': KLINE_TA+FUTURES+TIME, 'all': KLINE_TA+PM_ORDERBOOK+FUTURES+TIME}
+FEATURE_SETS = {'kline_basic': KLINE_BASIC+TIME, 'kline_ta': KLINE_TA+TIME, 'kline_pm_prob': KLINE_TA+PM_PROB+TIME, 'kline_pm_orderbook': KLINE_TA+PM_ORDERBOOK+TIME, 'kline_pm_clob_agg': KLINE_TA+PM_CLOB_AGG+TIME, 'kline_futures': KLINE_TA+FUTURES+TIME, 'all': KLINE_TA+PM_ORDERBOOK+FUTURES+TIME}
 
 
 def load_dataset(asset: str, interval: str, target: str, feature_set: str = 'all'):

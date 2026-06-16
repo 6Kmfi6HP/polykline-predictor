@@ -7,6 +7,54 @@ from app.config import get_settings
 from app.storage.db import connect, execute_script
 
 
+CLOB_AGG_FEATURE_COLUMNS = (
+    'pm_clob_agg_source_lag_ms',
+    'pm_clob_agg_midpoint_change_5s',
+    'pm_clob_agg_midpoint_return_5s',
+    'pm_clob_agg_spread_mean_5s',
+    'pm_clob_agg_spread_max_5s',
+    'pm_clob_agg_spread_last_5s',
+    'pm_clob_agg_imbalance_mean_5s',
+    'pm_clob_agg_imbalance_last_5s',
+    'pm_clob_agg_imbalance_slope_5s',
+    'pm_clob_agg_quote_update_count_5s',
+    'pm_clob_agg_best_bid_volatility_5s',
+    'pm_clob_agg_best_ask_volatility_5s',
+    'pm_clob_agg_depth_5_sum_last_5s',
+    'pm_clob_agg_sample_count_5s',
+    'pm_clob_agg_book_hash_changed_5s',
+    'pm_clob_agg_midpoint_change_15s',
+    'pm_clob_agg_midpoint_return_15s',
+    'pm_clob_agg_spread_mean_15s',
+    'pm_clob_agg_spread_max_15s',
+    'pm_clob_agg_spread_last_15s',
+    'pm_clob_agg_imbalance_mean_15s',
+    'pm_clob_agg_imbalance_last_15s',
+    'pm_clob_agg_imbalance_slope_15s',
+    'pm_clob_agg_quote_update_count_15s',
+    'pm_clob_agg_best_bid_volatility_15s',
+    'pm_clob_agg_best_ask_volatility_15s',
+    'pm_clob_agg_depth_5_sum_last_15s',
+    'pm_clob_agg_sample_count_15s',
+    'pm_clob_agg_book_hash_changed_15s',
+    'pm_clob_agg_midpoint_change_60s',
+    'pm_clob_agg_midpoint_return_60s',
+    'pm_clob_agg_spread_mean_60s',
+    'pm_clob_agg_spread_max_60s',
+    'pm_clob_agg_spread_last_60s',
+    'pm_clob_agg_imbalance_mean_60s',
+    'pm_clob_agg_imbalance_last_60s',
+    'pm_clob_agg_imbalance_slope_60s',
+    'pm_clob_agg_quote_update_count_60s',
+    'pm_clob_agg_best_bid_volatility_60s',
+    'pm_clob_agg_best_ask_volatility_60s',
+    'pm_clob_agg_depth_5_sum_last_60s',
+    'pm_clob_agg_sample_count_60s',
+    'pm_clob_agg_book_hash_changed_60s',
+)
+
+
+
 def init_db(db_path: str | Path | None = None) -> Path:
     target = Path(db_path) if db_path else get_settings().db_path
     schema = Path(__file__).with_name('schema.sql').read_text(encoding='utf-8')
@@ -48,6 +96,10 @@ def _ensure_runtime_columns(db_path: Path) -> None:
             ON polymarket_clob_aggregates(asset, interval, feature_cutoff_ms DESC)''')
         conn.execute('''CREATE INDEX IF NOT EXISTS idx_pm_clob_aggregates_slot_token_cutoff
             ON polymarket_clob_aggregates(asset, horizon_minutes, slot_ts, token_id, feature_cutoff_ms DESC)''')
+        feature_bar_cols = {row[1] for row in conn.execute('PRAGMA table_info(feature_bars)').fetchall()}
+        for name in CLOB_AGG_FEATURE_COLUMNS:
+            if name not in feature_bar_cols:
+                conn.execute(f'ALTER TABLE feature_bars ADD COLUMN {name} REAL')
         cols = {row[1] for row in conn.execute('PRAGMA table_info(predictions)').fetchall()}
         for name in ['latest_price', 'pred_price_1', 'pred_price_3', 'pred_price_5']:
             if name not in cols:
