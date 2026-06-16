@@ -842,6 +842,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ 单元测试覆盖 cutoff 前后边界，不改变 aggregate materialize 写入行为。
 5. ✅ 诊断保持只读；不执行 materialize apply，不 rebuild features，不进入 ablation，不调整 trainer 默认 feature_set。
 
+
+### 第 31 个提交：CLOB snapshot cutoff diagnostics summary / recommendation（✅ 已完成，2026-06-16）
+
+1. ✅ 在第 30 个提交的只读 cutoff diagnostics 上新增 summary / recommendation 层。
+2. ✅ 输出 `reason_summary`、`recommendation`、`short_window_decision`、`apply_smoke_recommended`，让 CLI 结果可直接用于下一步决策。
+3. ✅ 判断 5s / 15s visible coverage 是否不足、是否主要由 before-outside snapshots 导致、是否存在 cutoff-after diagnostic-only snapshots、是否存在 closed-slot visibility loss，以及 no bars / no snapshots 情况。
+4. ✅ 明确 no-leakage 约束不变：`source_ts_ms <= cutoff` 且 slot 未关闭才可作为 feature-visible；`source_ts_ms > cutoff` 只能进入 diagnostics / recommendation，不能进入 feature。
+5. ✅ Summary 只读；不改变 materialize 写入行为，不启用 automated apply，不执行 apply smoke，不 rebuild features，不进入 ablation，不修改 trainer 默认 feature_set，不把 `pm_clob_agg_` 加入 `FEATURE_SETS['all']`。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -2691,4 +2700,89 @@ docker compose exec -T \
 
 - 继续观察 cutoff offset diagnostics 与 coverage diagnostics；只有当 5s / 15s visible coverage 明显改善，再考虑显式 CLI apply smoke。
 - 不应仅凭本轮诊断把 `kline_pm_clob_agg` 加入默认训练；仍需完整 ordered / walk-forward ablation 证明收益。
+
+
+## 45. 2026-06-16 执行记录：CLOB snapshot cutoff diagnostics summary / recommendation
+
+执行范围：完成第 31 个提交，在第 30 个提交的只读 cutoff diagnostics 上新增 summary / recommendation 层。该轮不修改 `polymarket_clob_aggregates` 写入路径，不启用 automated materialize apply，不执行 materialize apply / apply smoke，不 rebuild features，不进入 ablation，不修改 trainer 默认 feature_set，不把 `pm_clob_agg_` 加入 `FEATURE_SETS['all']`，不新增交易、下单、钱包、私钥或资金功能。
+
+### 执行前记录
+
+- 已读取根目录 `AGENTS.md`。
+- 已读取相关子目录 `AGENTS.md`：`app/features/AGENTS.md`、`app/services/AGENTS.md`、`app/storage/AGENTS.md`、`app/training/AGENTS.md`、`app/collectors/AGENTS.md`。
+- `git status --short` 执行前显示既有未提交项：`M AGENTS.md`、`.lsp/`、`.omo/`、`.opencode/`、以及多个子目录 `AGENTS.md` 未跟踪文件。本轮未暂存这些既有项。
+- `git log --oneline -30` 执行前最新提交为 `cbf098c docs: record clob snapshot cutoff diagnostics`，其前一提交为 `d432aff feat: diagnose clob snapshot cutoff offsets`。
+- 已读取计划片段 `sed -n '830,900p' docs/evaluation-gating-next-steps-plan.md` 与执行记录片段 `sed -n '2610,2735p' docs/evaluation-gating-next-steps-plan.md`。
+- 已执行 `rg -n "clob-snapshot-cutoff-diagnostics|cutoff offset|nearest_before_cutoff|nearest_after_cutoff|window_coverage|pm_clob_agg|FEATURE_SETS|materialize_apply|CLOB_AGGREGATE" app tests docs/evaluation-gating-next-steps-plan.md`，确认现有 CLI、diagnostics、CLOB aggregate、feature set 与 materialize 边界。
+
+### 代码实现
+
+- 新增 `app/features/clob_snapshot_recommendation.py`：
+  - 新增 `summarize_snapshot_cutoff_diagnostics(result)`。
+  - 输出 `reason_summary`、`recommendation`、`short_window_decision`、`apply_smoke_recommended`。
+  - no bars：建议先验证 / 采集 `crypto_klines`，`apply_smoke_recommended=false`。
+  - no snapshots：建议先采集 CLOB snapshots，`apply_smoke_recommended=false`。
+  - no feature-visible before snapshots：提示 cutoff-after snapshots 只能 diagnostic-only，并建议观察 cadence / cutoff timing，`apply_smoke_recommended=false`。
+  - 5s / 15s coverage 不足：识别 before-outside、after-only、closed-slot 原因，建议继续只读诊断，不运行 apply，`apply_smoke_recommended=false`。
+  - 5s / 15s coverage 足够：仅给出“显式人工 apply smoke 可作为下一步”的建议，`apply_smoke_recommended=true`，但不自动写库、不改变默认配置。
+- 更新 `app/features/clob_snapshot_diagnostics.py`：
+  - 对正常诊断、no bars、no snapshots 均附加 summary 字段。
+  - 保持既有 `rows`、`nearest_before_cutoff_ms`、`nearest_after_cutoff_ms`、`window_coverage`、`latest_bar`、`no_leakage`、`dry_run=true`、`writes=false` 输出语义不变。
+- 更新 `tests/test_clob_snapshot_diagnostics.py`：
+  - 覆盖短窗口 coverage 低且 before-outside 高时 `apply_smoke_recommended=false`。
+  - 覆盖 cutoff-after / after-only 明显存在时 recommendation 指向 cadence / cutoff timing，而不是 apply。
+  - 覆盖 5s / 15s coverage 足够时 `apply_smoke_recommended=true`，但只作为显式人工下一步建议。
+  - 覆盖 no bars / no snapshots 的 recommendation。
+  - 覆盖 summary 字段不影响既有 rows / stats / no-leakage / dry-run 字段。
+  - 继续断言 `FEATURE_SETS['all']` 不含 `pm_clob_agg_`。
+
+### 本地测试验证
+
+- TDD 失败确认：新增测试首次运行失败，错误为缺少 `apply_smoke_recommended` 等 summary 字段，`tests/test_clob_snapshot_diagnostics.py` 中 7 个断言失败。
+- 新增诊断测试：`uv run --with pytest python -m pytest -q tests/test_clob_snapshot_diagnostics.py`：通过，exit code `0`。
+- 本地 compile + targeted tests：`uv run --with pytest python -m compileall app scripts tests && uv run --with pytest python -m pytest -q tests/test_clob_snapshot_diagnostics.py tests/test_clob_aggregate_features.py tests/test_clob_aggregate_maintenance.py tests/test_clob_aggregation_store.py`：通过，exit code `0`，输出到 `[100%]`。
+- 本地 full tests：`uv run --with pytest python -m pytest -q`：通过，exit code `0`，输出到 `[100%]`。
+- 本地 CLI smoke：`uv run --with pytest python -m app.cli clob-snapshot-cutoff-diagnostics --asset BTC --interval 5m --limit-bars 20 --snapshot-limit 1000`：通过，`dry_run=true`、`writes=false`。
+- 本地 CLI 摘要：`status=ok`、`bar_count=20`、`snapshot_count=1000`、`matched_bar_count=20`；5s visible coverage `0/20 = 0.0`；15s visible coverage `2/20 = 0.1`；60s visible coverage `10/20 = 0.5`；`nearest_before_cutoff_ms.mean=56500.0`、`p50=60500.0`、`p90=82800.00000000003`；`nearest_after_cutoff_ms.mean=50000.0`；latest bar `nearest_before_cutoff_ms=142000`；`short_window_decision=insufficient_short_window_coverage`；`apply_smoke_recommended=false`。
+
+### Docker / 运行时验证
+
+- `docker compose config -q`：通过。
+- `docker compose ps`：执行前 `api`、`data-worker`、`predictor`、`trainer` 均 running / healthy。
+- `docker compose build api`：通过；由于 `Dockerfile` 使用 `COPY . .`，需重建 API 镜像才能验证容器内新代码。
+- `docker compose up -d --no-deps --force-recreate api`：通过，API 容器重建后恢复 healthy。
+- Docker compile + targeted tests：`docker compose exec -T api python -m compileall app scripts tests && docker compose exec -T api python -m pytest -q tests/test_clob_snapshot_diagnostics.py tests/test_clob_aggregate_features.py tests/test_clob_aggregate_maintenance.py tests/test_clob_aggregation_store.py`：通过，exit code `0`，输出到 `[100%]`。
+- Docker full tests：`docker compose exec -T api python -m pytest -q`：通过，exit code `0`，输出到 `[100%]`。
+- Docker CLI smoke：`docker compose exec -T api python -m app.cli clob-snapshot-cutoff-diagnostics --asset BTC --interval 5m --limit-bars 20 --snapshot-limit 1000`：通过，`dry_run=true`、`writes=false`。
+- `/api/health`：返回 `{"ok":true}`。
+- `/api/workers/health`：返回 `ok=true`；`data-worker`、`trainer`、`predictor` 均 `health_status='ok'`、`healthy=true`、`status='ok'`。
+
+### Docker CLI 诊断输出摘要
+
+- `status='ok'`，`bar_count=20`，`snapshot_count=1000`，`matched_bar_count=20`。
+- 5s visible coverage：`visible_bar_count=0/20`，coverage `0.0`；`after_only_bar_count=0`；`before_outside_only_bar_count=20`；`closed_slot_bar_count=0`。
+- 15s visible coverage：`visible_bar_count=2/20`，coverage `0.1`；`after_only_bar_count=1`；`before_outside_only_bar_count=18`；`closed_slot_bar_count=0`。
+- 60s visible coverage：`visible_bar_count=10/20`，coverage `0.5`；`after_only_bar_count=9`；`before_outside_only_bar_count=10`；`closed_slot_bar_count=0`。
+- `nearest_before_cutoff_ms.mean=61650.0`、`p50=60500.0`、`p90=82800.00000000003`。
+- `nearest_after_cutoff_ms.mean=50000.0`。
+- latest bar `nearest_before_cutoff_ms=245000`。
+- `reason_summary='5s/15s visible coverage is below the decision threshold. Feature-visible snapshots are mostly outside 5s/15s windows. Cutoff-after snapshots exist and are diagnostic-only.'`
+- `recommendation='Do not run apply; continue read-only diagnostics and inspect CLOB snapshot cadence/cutoff timing before any materialization.'`
+- `short_window_decision='insufficient_short_window_coverage'`。
+- `apply_smoke_recommended=false`。
+
+### 结论
+
+- 第 31 个提交已完成。
+- Summary / recommendation 层只读，不改变 materialize 写入行为，不启用 automated apply，不执行 apply，不 rebuild features，不进入 ablation。
+- 当前 BTC 5m Docker 诊断仍显示 5s / 15s short-window coverage 不足，主要原因是 feature-visible snapshots 多数位于短窗口外；部分 cutoff-after snapshots 只能作为 diagnostic-only。
+- 当前建议为 `insufficient_short_window_coverage`，`apply_smoke_recommended=false`；不应进行 apply smoke。
+- 未修改 trainer 默认 feature_set。
+- 未把 `pm_clob_agg_` 加入 `FEATURE_SETS['all']`。
+- 未新增交易、下单、钱包、私钥、资金或实盘交易相关功能。
+
+### 后续项
+
+- 继续观察 CLOB snapshot cutoff diagnostics；只有 5s / 15s visible coverage 明显改善且 summary 转为 `manual_apply_smoke_candidate`，才考虑显式人工 CLI apply smoke。
+- 在完整 ordered / walk-forward ablation 证明收益前，不修改 trainer 默认 feature_set，不把 `pm_clob_agg_` 合入 `all`。
 
