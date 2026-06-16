@@ -762,6 +762,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ 自动维护默认 dry-run；只有同时启用 apply 配置才写入 aggregate rows。
 5. ✅ materialize 异常记录为 data quality event，不影响常规采集、特征构建、训练或预测。
 
+
+### 第 22 个提交：CLOB aggregate Docker 验证（✅ 已完成，2026-06-16）
+
+1. ✅ Docker Compose 配置校验通过。
+2. ✅ 重建并重启 `api` / `data-worker`。
+3. ✅ 容器内 migrations / compile / targeted tests / full tests 通过。
+4. ✅ API health、worker health、system status 和 prediction smoke 通过。
+5. ✅ CLOB aggregate materialize maintenance 默认 disabled smoke 和 CLI dry-run smoke 通过。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -2211,4 +2220,44 @@ P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：�
 ### 下一步
 
 继续保守推进：在 Docker 内重建受影响服务并执行 migrations / targeted tests / CLI smoke，确认新 feature_bars columns、data-worker disabled summary 和 `/api/system/status` 不受影响；随后可执行一轮 dry-run data-worker smoke，不开启 apply。
+## 37. 2026-06-16 执行记录：CLOB aggregate Docker 验证
+
+执行范围：对第 20-21 个提交涉及的 CLOB aggregate feature-set 和 materialize maintenance 进行 Docker 层验证。验证只使用默认关闭 / dry-run 行为，不开启 apply，不改变运行中 aggregate 表数据。
+
+### 完成内容
+
+- Docker Compose 配置校验通过。
+- 重建 `api` 与 `data-worker` 镜像。
+- 重启 `api` 与 `data-worker`，不重启 trainer / predictor。
+- 在容器内执行 migrations、compile、targeted tests 和 full pytest。
+- 执行 API / worker / prediction smoke。
+- 执行 CLOB aggregate materialize disabled maintenance smoke。
+- 执行 CLOB aggregate materialize CLI dry-run smoke。
+- 更新推荐执行顺序：新增第 22 个提交，并标记 CLOB aggregate Docker 验证完成。
+
+### 验证结果
+
+- `docker compose config -q`：通过。
+- `docker compose build api data-worker`：通过。
+- `docker compose up -d --no-deps --force-recreate api data-worker`：通过。
+- `docker compose exec -T api python -m app.storage.migrations --db data/app.db`：通过，输出 `data/app.db`。
+- `docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker targeted tests：`tests/test_clob_aggregate_maintenance.py tests/test_clob_aggregate_features.py tests/test_clob_aggregation_store.py`：通过，`14 passed`。
+- Docker full tests：`docker compose exec -T api python -m pytest -q`：通过，`93 passed`。
+- `/api/health`：返回 `{"ok":true}`。
+- `/api/workers/health`：返回 `ok=true`，`data-worker`、`trainer`、`predictor` 均 healthy。
+- `/api/system/status` summary：`ok=True`，`polymarket_clob_aggregates=0`，三类 worker health 均为 `ok`。
+- `docker compose ps`：`api`、`data-worker`、`predictor`、`trainer` 均 healthy。
+- Prediction smoke：`GET /api/predictions/latest?asset=BTC&interval=5m` 返回 `data_status='ok'`。
+- CLOB aggregate maintenance disabled smoke：`maybe_run_clob_aggregate_materialize('BTC', '5m')` 返回 `enabled=false`、`dry_run=true`、`status='skipped'`、`reason='disabled'`。
+- CLOB aggregate materialize CLI dry-run smoke：`python -m app.cli clob-aggregate-materialize --asset BTC --interval 5m --limit-bars 1 --snapshot-limit 20` 返回 `status='ok'`、`dry_run=true`、`writes=false`、`aggregate_row_count=5`、`written=0`。
+
+### 遗留风险
+
+- Docker 验证未开启 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_ENABLED` 或 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_APPLY`，因此没有验证自动 apply 写入路径；该路径已有单元测试覆盖。
+- 运行中的 `trainer` / `predictor` 未重建；本轮代码只影响 API CLI、data-worker maintenance、feature build/schema，未改 trainer / predictor runtime path。
+
+### 下一步
+
+继续推进时可先执行一轮持久化 aggregate materialize smoke：显式运行 `clob-aggregate-materialize --apply` 写入少量 BTC 5m rows，然后重新 `build-features` 并对 `kline_pm_clob_agg` 做一轮小 fold walk-forward ablation。确认指标有增益前，不修改 `POLYKLINE_TRAIN_FEATURE_SET=all`。
 
