@@ -92,6 +92,28 @@ def test_clob_aggregate_materialize_maintenance_runs_dry_run_and_marks_attempt(t
     assert lock is None
 
 
+def test_clob_aggregate_materialize_maintenance_passes_apply_mode(tmp_path, monkeypatch):
+    _use_tmp_settings(tmp_path, monkeypatch, materialize_enabled=True, materialize_apply=True)
+    calls = []
+
+    def fake_materialize(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {'status': 'ok', 'aggregate_row_count': 3, 'written': 3, 'dry_run': False}
+
+    monkeypatch.setattr(maintenance, 'materialize_clob_aggregates', fake_materialize)
+
+    result = maintenance.maybe_run_clob_aggregate_materialize('btc', '5m', now=NOW)
+    last = fetch_one('SELECT * FROM job_locks WHERE name=?', (maintenance.clob_aggregate_last_run_name('BTC', '5m'),))
+
+    assert result['status'] == 'ok'
+    assert result['apply'] is True
+    assert result['dry_run'] is False
+    assert result['materialize']['dry_run'] is False
+    assert calls[0][0] == ('BTC', '5m')
+    assert calls[0][1]['apply'] is True
+    assert last['owner'] == 'applied'
+
+
 def test_clob_aggregate_materialize_maintenance_skips_before_interval(tmp_path, monkeypatch):
     _use_tmp_settings(tmp_path, monkeypatch, materialize_enabled=True, materialize_interval_seconds=86_400)
     maintenance.mark_clob_aggregate_attempt('BTC', '5m', NOW - 100, 'dry_run')
