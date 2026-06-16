@@ -146,15 +146,43 @@ def test_clob_aggregate_feature_coverage_reports_lag_and_window_density(tmp_path
             'pm_clob_agg_sample_count_15s': 0,
             'pm_clob_agg_sample_count_60s': None,
         },
+        {
+            'asset': 'BTC',
+            'interval': '5m',
+            'bar_open_time': BASE_MS + 2 * INTERVAL_MS,
+            'pm_clob_agg_source_lag_ms': None,
+            'pm_clob_agg_sample_count_5s': 0,
+            'pm_clob_agg_sample_count_15s': 2,
+            'pm_clob_agg_sample_count_60s': None,
+        },
     ])
 
     result = clob_aggregate_feature_coverage('btc', '5m')
 
-    assert result['rows'] == 2
+    assert result['rows'] == 3
+    assert result['latest_bar_open_time'] == BASE_MS + 2 * INTERVAL_MS
+    assert result['latest_source_lag_bar_open_time'] == BASE_MS + INTERVAL_MS
+    assert result['source_lag_latest_age_bars'] == 1
     assert result['source_lag_ms']['non_null'] == 2
     assert result['source_lag_ms']['mean'] == 31000.0
-    assert result['windows']['5s']['sample_count_non_null'] == 1
+    assert result['windows']['5s']['sample_count_non_null'] == 2
     assert result['windows']['5s']['sample_count_positive'] == 1
-    assert result['windows']['15s']['sample_count_non_null'] == 2
-    assert result['windows']['15s']['sample_count_positive'] == 1
-    assert result['windows']['60s']['sample_count_coverage'] == 0.5
+    assert result['windows']['5s']['latest_sample_count_bar_open_time'] == BASE_MS + 2 * INTERVAL_MS
+    assert result['windows']['5s']['latest_positive_sample_count_bar_open_time'] == BASE_MS
+    assert result['windows']['15s']['sample_count_non_null'] == 3
+    assert result['windows']['15s']['sample_count_positive'] == 2
+    assert result['windows']['15s']['latest_positive_sample_count_bar_open_time'] == BASE_MS + 2 * INTERVAL_MS
+    assert result['windows']['60s']['sample_count_coverage'] == pytest.approx(1 / 3)
+
+
+def test_clob_aggregate_feature_coverage_reports_empty_freshness(tmp_path, monkeypatch):
+    _use_tmp_db(tmp_path, monkeypatch)
+
+    result = clob_aggregate_feature_coverage('btc', '5m')
+
+    assert result['rows'] == 0
+    assert result['latest_bar_open_time'] is None
+    assert result['latest_source_lag_bar_open_time'] is None
+    assert result['source_lag_latest_age_bars'] is None
+    assert result['windows']['5s']['latest_sample_count_bar_open_time'] is None
+    assert result['windows']['5s']['latest_positive_sample_count_bar_open_time'] is None

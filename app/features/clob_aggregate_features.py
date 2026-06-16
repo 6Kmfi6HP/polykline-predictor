@@ -135,6 +135,8 @@ def clob_aggregate_feature_coverage(asset: str, interval: str = '5m') -> dict[st
     asset_key = asset.upper()
     row = fetch_all(
         """SELECT COUNT(*) AS rows,
+                  MAX(bar_open_time) AS latest_bar_open_time,
+                  MAX(CASE WHEN pm_clob_agg_source_lag_ms IS NOT NULL THEN bar_open_time END) AS latest_lag_bar_open_time,
                   SUM(CASE WHEN pm_clob_agg_source_lag_ms IS NOT NULL THEN 1 ELSE 0 END) AS lag_non_null,
                   MIN(pm_clob_agg_source_lag_ms) AS lag_min,
                   AVG(pm_clob_agg_source_lag_ms) AS lag_mean,
@@ -144,10 +146,15 @@ def clob_aggregate_feature_coverage(asset: str, interval: str = '5m') -> dict[st
         (asset_key, interval),
     )[0]
     total = int(row.get('rows') or 0)
+    latest_bar = _int_or_none(row.get('latest_bar_open_time'))
+    latest_lag_bar = _int_or_none(row.get('latest_lag_bar_open_time'))
     return {
         'asset': asset_key,
         'interval': interval,
         'rows': total,
+        'latest_bar_open_time': latest_bar,
+        'latest_source_lag_bar_open_time': latest_lag_bar,
+        'source_lag_latest_age_bars': _age_bars_after(asset_key, interval, latest_lag_bar),
         'source_lag_ms': {
             'non_null': int(row.get('lag_non_null') or 0),
             'coverage': _ratio(row.get('lag_non_null'), total),
@@ -162,10 +169,19 @@ def clob_aggregate_feature_coverage(asset: str, interval: str = '5m') -> dict[st
 def _window_coverage(asset: str, interval: str, label: str, total: int) -> dict[str, Any]:
     column = f'pm_clob_agg_sample_count_{label}'
     if column not in CLOB_AGG_FEATURE_COLUMNS:
-        return {'sample_count_non_null': 0, 'sample_count_positive': 0, 'sample_count_coverage': 0.0, 'positive_coverage': 0.0}
+        return {
+            'sample_count_non_null': 0,
+            'sample_count_positive': 0,
+            'sample_count_coverage': 0.0,
+            'positive_coverage': 0.0,
+            'latest_sample_count_bar_open_time': None,
+            'latest_positive_sample_count_bar_open_time': None,
+        }
     rows = fetch_all(
         f"""SELECT SUM(CASE WHEN {column} IS NOT NULL THEN 1 ELSE 0 END) AS non_null,
-                   SUM(CASE WHEN {column} > 0 THEN 1 ELSE 0 END) AS positive
+                   SUM(CASE WHEN {column} > 0 THEN 1 ELSE 0 END) AS positive,
+                   MAX(CASE WHEN {column} IS NOT NULL THEN bar_open_time END) AS latest_non_null_bar,
+                   MAX(CASE WHEN {column} > 0 THEN bar_open_time END) AS latest_positive_bar
             FROM feature_bars
             WHERE asset=? AND interval=?""",
         (asset, interval),
@@ -178,7 +194,21 @@ def _window_coverage(asset: str, interval: str, label: str, total: int) -> dict[
         'sample_count_positive': positive,
         'sample_count_coverage': _ratio(non_null, total),
         'positive_coverage': _ratio(positive, total),
+        'latest_sample_count_bar_open_time': _int_or_none(row.get('latest_non_null_bar')),
+        'latest_positive_sample_count_bar_open_time': _int_or_none(row.get('latest_positive_bar')),
     }
+
+
+def _age_bars_after(asset: str, interval: str, bar_open_time: int | None) -> int | None:
+    if bar_open_time is None:
+        return None
+    rows = fetch_all(
+        """SELECT COUNT(*) AS rows
+           FROM feature_bars
+           WHERE asset=? AND interval=? AND bar_open_time>?""",
+        (asset, interval, int(bar_open_time)),
+    )
+    return int((rows[0] if rows else {}).get('rows') or 0)
 
 
 def _ratio(value: Any, total: int) -> float:
