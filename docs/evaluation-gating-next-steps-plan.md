@@ -789,6 +789,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ 新增 `clob-aggregate-coverage` CLI。
 5. ✅ 增加单元测试，后续可用该报告决定是否继续完整 ablation。
 
+
+### 第 25 个提交：CLOB aggregate coverage Docker 验证（✅ 已完成，2026-06-16）
+
+1. ✅ 重建并重启 `api` / `data-worker`。
+2. ✅ 容器内 coverage report 测试通过。
+3. ✅ `clob-aggregate-coverage` CLI smoke 通过。
+4. ✅ 覆盖率结果确认当前 5s / 15s / 60s sample_count 覆盖不足。
+5. ✅ API 和所有 worker 最终 healthy。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -2339,4 +2348,38 @@ P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：�
 ### 下一步
 
 在 Docker 内重建 API 镜像并执行 `clob-aggregate-coverage` CLI smoke；若 coverage 报告显示 5s / 15s / 60s sample_count 覆盖率仍接近 0，应优先调整 CLOB snapshot 采样频率或 materialize 时机，而不是将 `kline_pm_clob_agg` 推入默认 trainer feature_set。
+
+## 40. 2026-06-16 执行记录：CLOB aggregate coverage Docker 验证
+
+执行范围：对第 24 个提交新增的 coverage report 进行 Docker 层验证，并记录真实库 BTC 5m 覆盖率结果。
+
+### 完成内容
+
+- 重建 `api` 与 `data-worker` 镜像。
+- 重启 `api` 与 `data-worker`，不重启 trainer / predictor。
+- 在容器内执行 `tests/test_clob_aggregate_features.py`。
+- 执行 `clob-aggregate-coverage` CLI smoke。
+- 检查 API 与 worker health。
+- 更新推荐执行顺序：新增第 25 个提交，并标记 CLOB aggregate coverage Docker 验证完成。
+
+### 验证结果
+
+- `docker compose build api data-worker`：通过。
+- `docker compose up -d --no-deps --force-recreate api data-worker`：通过。
+- Docker targeted test：`tests/test_clob_aggregate_features.py`：通过，`5 passed`。
+- Coverage CLI smoke：`BTC 5m` 返回 `rows=1264`。
+- Coverage CLI smoke：`source_lag_ms.non_null=3`、coverage `0.0023734177215189874`、min `83000`、mean `107666.66666666667`、max `136000`。
+- Coverage CLI smoke：5s / 15s / 60s sample_count coverage 均为 `0.0`。
+- `/api/health`：返回 `{"ok":true}`。
+- `docker compose ps`：`api`、`data-worker`、`predictor`、`trainer` 最终均为 healthy。
+
+### 结论
+
+- Coverage CLI 在 Docker 内可用。
+- 当前 BTC 5m CLOB aggregate 的窗口样本覆盖明显不足；这解释了 `kline_pm_clob_agg` 暂未优于 `kline_ta`。
+- 继续保持 trainer 默认 feature_set 不变。
+
+### 下一步
+
+下一阶段应集中在 CLOB snapshot freshness：在不提高系统压力过多的前提下，先让 data-worker 的 CLOB snapshot 与 bar cutoff 更接近，再重新 materialize aggregates、build features、查看 coverage report，并最后跑完整 ablation。
 
