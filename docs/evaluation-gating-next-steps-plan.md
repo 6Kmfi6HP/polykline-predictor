@@ -815,6 +815,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ 测试覆盖空表、sample_count 为 `0` 与 positive sample_count 的区别。
 5. ✅ Docker 真实库 smoke 确认 60s coverage 可因显式 apply 小幅改善，但 5s / 15s 仍不足；不修改 trainer 默认 feature_set。
 
+
+### 第 28 个提交：CLOB aggregate pre-materialize snapshot prefetch（✅ 已完成，2026-06-16）
+
+1. ✅ 新增默认关闭的 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_ENABLED=0`。
+2. ✅ 新增 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_MAX_SLOTS=8` 控制补采样 slot 数。
+3. ✅ `data-worker` 在本轮未执行常规 CLOB collect、且显式启用 prefetch 与 materialize maintenance 时，于 materialize 前补采 CLOB snapshots。
+4. ✅ 默认行为不变：prefetch 默认关闭，automated materialize 与 apply 仍默认关闭。
+5. ✅ 测试覆盖 prefetch 先于 materialize 执行，以及默认关闭时不补采样。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -2472,4 +2481,53 @@ P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：�
 - 在不提高系统压力过多的前提下，评估更短的 CLOB refresh interval 或 cutoff 附近补采样策略。
 - 继续使用 coverage diagnostics 观察 `latest_source_lag_bar_open_time`、`source_lag_latest_age_bars` 与 5s / 15s / 60s sample_count 分布。
 - 只有当 coverage 显著改善且完整 ordered / walk-forward ablation 证明 `kline_pm_clob_agg` 优于 baseline 时，才应考虑调整默认训练候选。
+
+## 42. 2026-06-16 执行记录：CLOB materialize 前补采样
+
+执行范围：继续推进 CLOB snapshot freshness，但保持保守边界。本轮只新增默认关闭的 pre-materialize snapshot prefetch 配置与 data-worker 接入；不修改 trainer 默认 feature_set，不修改 `all` feature_set，不开启 automated materialize apply，不新增 WebSocket ingestion，不涉及交易、下单、钱包、私钥或资金功能。
+
+### 代码实现
+
+- 更新 `app/config.py`：
+  - 新增 `clob_aggregate_materialize_prefetch_enabled`，环境变量 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_ENABLED`，默认 `0`。
+  - 新增 `clob_aggregate_materialize_prefetch_max_slots`，环境变量 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_MAX_SLOTS`，默认 `8`。
+- 更新 `.env.example`：记录上述两个默认关闭 / 默认值配置。
+- 更新 `app/services/data_worker.py`：
+  - 新增 `_should_prefetch_clob_before_materialize(settings, horizon)`。
+  - 当 `collect_clob=False`、`POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_ENABLED=1`、`POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_ENABLED=1` 且 horizon 在配置范围内时，先调用 `PolymarketClobCollector.collect_for_asset(...)`。
+  - prefetch 结果写入 interval summary 的 `clob_aggregate_prefetch_snapshots_saved`。
+  - prefetch 异常记录为 `clob_aggregate_prefetch` data quality event，并继续执行后续 summary 路径。
+- 更新 `tests/test_clob_aggregate_maintenance.py`：
+  - 覆盖 prefetch 在 materialize 前执行。
+  - 覆盖默认关闭时不执行 prefetch。
+
+### 测试验证
+
+- TDD 失败确认：新增 prefetch 测试初次失败，原因是 data-worker summary 中缺少 `clob_aggregate_prefetch_snapshots_saved`。
+- 本地 targeted test：`uv run --with pytest python -m pytest -q tests/test_clob_aggregate_maintenance.py`：通过，`8 passed`。
+- 本地相关测试：`uv run --with pytest python -m pytest -q tests/test_clob_aggregate_maintenance.py tests/test_clob_aggregate_features.py tests/test_clob_aggregation_store.py tests/test_retention_maintenance.py`：通过，`25 passed`。
+- 本地 compile：`uv run --with pytest python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest python -m pytest -q`：通过，`98 passed`。
+
+### Docker / 运行时验证
+
+- `docker compose build api data-worker`：通过。
+- `docker compose up -d --no-deps --force-recreate api data-worker`：通过。
+- Docker compile：`docker compose exec -T api python -m compileall app scripts tests`：通过。
+- Docker targeted test：`docker compose exec -T api python -m pytest -q tests/test_clob_aggregate_maintenance.py`：通过，`8 passed`。
+- Docker full test：`docker compose exec -T api python -m pytest -q`：通过，`98 passed`。
+- `docker compose ps`：`api`、`data-worker`、`predictor`、`trainer` 均为 healthy。
+- `/api/health`：返回 `{"ok":true}`。
+- `/api/workers/health`：返回 `ok=true`，`data-worker`、`trainer`、`predictor` 均 `healthy=true`。
+
+### 结论
+
+- data-worker 现在具备默认关闭的 cutoff freshness 改善路径：在 automated materialize 运行前可先补采样 CLOB snapshots。
+- 默认部署行为不变：prefetch 默认关闭，materialize maintenance 默认关闭，apply 默认关闭。
+- 该改动只改善后续启用 materialize maintenance 时的 snapshot 新鲜度；不会让 `kline_pm_clob_agg` 自动进入默认训练。
+
+### 后续优化事项
+
+- 可在维护窗口显式启用 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_ENABLED=1` 与 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_ENABLED=1`，保持 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_APPLY=0` 先观察 dry-run summary。
+- 如果 dry-run summary 显示 source lag 与 5s / 15s / 60s window sample_count 改善，再显式执行 CLI apply smoke、rebuild features、coverage report 与完整 ablation。
 
