@@ -156,6 +156,8 @@ class Settings:
     clob_aggregate_materialize_lock_ttl_seconds: int = _int_env('POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_LOCK_TTL_SECONDS', '3600')
     clob_aggregate_materialize_limit_bars: int = _int_env('POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_LIMIT_BARS', '288')
     clob_aggregate_materialize_snapshot_limit: int = _int_env('POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_SNAPSHOT_LIMIT', '10000')
+    clob_aggregate_materialize_prefetch_enabled: bool = _bool_env('POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_ENABLED', '0')
+    clob_aggregate_materialize_prefetch_max_slots: int = _int_env('POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_MAX_SLOTS', '8')
 
     # Retention cleanup. The CLI defaults to dry-run; automated maintenance is
     # disabled by default and still dry-runs unless apply is explicitly enabled.

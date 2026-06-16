@@ -54,6 +54,16 @@ def run_once(backfill: bool = False, collect_polymarket: bool = True, collect_cl
                         step['clob_snapshots_saved'] = clob_collector.collect_for_asset(asset, max_slots=8, horizon_minutes=horizon)
                     except Exception as exc:
                         _record_error(summary, 'polymarket_clob', asset, interval, exc)
+                elif _should_prefetch_clob_before_materialize(settings, horizon):
+                    try:
+                        slots = max(1, int(getattr(settings, 'clob_aggregate_materialize_prefetch_max_slots', 8)))
+                        step['clob_aggregate_prefetch_snapshots_saved'] = clob_collector.collect_for_asset(
+                            asset,
+                            max_slots=slots,
+                            horizon_minutes=horizon,
+                        )
+                    except Exception as exc:
+                        _record_error(summary, 'clob_aggregate_prefetch', asset, interval, exc)
             step['clob_aggregate_materialize'] = maybe_run_clob_aggregate_materialize(asset, interval)
             try:
                 step['features_labels'] = build_and_store(asset, interval)
@@ -71,6 +81,14 @@ def run_once(backfill: bool = False, collect_polymarket: bool = True, collect_cl
 def _horizon_minutes(interval: str) -> int | None:
     ms = INTERVAL_MS.get(interval)
     return int(ms / 60_000) if ms else None
+
+
+def _should_prefetch_clob_before_materialize(settings: Any, horizon: int | None) -> bool:
+    return (
+        bool(getattr(settings, 'clob_aggregate_materialize_enabled', False))
+        and bool(getattr(settings, 'clob_aggregate_materialize_prefetch_enabled', False))
+        and horizon in getattr(settings, 'polymarket_horizons', [])
+    )
 
 
 def _record_error(summary: dict[str, Any], source: str, asset: str, interval: str, exc: Exception) -> None:
