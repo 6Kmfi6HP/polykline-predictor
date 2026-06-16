@@ -771,6 +771,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ API health、worker health、system status 和 prediction smoke 通过。
 5. ✅ CLOB aggregate materialize maintenance 默认 disabled smoke 和 CLI dry-run smoke 通过。
 
+
+### 第 23 个提交：CLOB aggregate persisted smoke + ablation（✅ 已完成，2026-06-16）
+
+1. ✅ 对真实 Docker 数据库执行少量 CLOB aggregate 持久化 smoke。
+2. ✅ 重新构建 BTC 5m feature bars。
+3. ✅ 验证 persisted aggregate 特征可进入 `feature_bars`。
+4. ✅ 执行 `kline_ta` vs `kline_pm_clob_agg` 小 fold walk-forward ablation。
+5. ✅ 记录结论：当前样本下 `kline_pm_clob_agg` 未优于 `kline_ta`，不应修改默认 trainer feature_set。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -2260,4 +2269,36 @@ P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：�
 ### 下一步
 
 继续推进时可先执行一轮持久化 aggregate materialize smoke：显式运行 `clob-aggregate-materialize --apply` 写入少量 BTC 5m rows，然后重新 `build-features` 并对 `kline_pm_clob_agg` 做一轮小 fold walk-forward ablation。确认指标有增益前，不修改 `POLYKLINE_TRAIN_FEATURE_SET=all`。
+
+## 38. 2026-06-16 执行记录：CLOB aggregate persisted smoke + ablation
+
+执行范围：在真实 Docker 数据库上做少量 CLOB aggregate persisted smoke，并验证 `kline_pm_clob_agg` 候选 feature_set 能跑通 walk-forward ablation。该步骤未修改 trainer 默认 feature_set。
+
+### 完成内容
+
+- 执行少量 BTC 5m materialize persisted smoke，范围为最近 3 根 bars 和 200 条 snapshots。
+- 执行 BTC 5m feature rebuild。
+- 验证 `feature_bars` 的 CLOB aggregate columns 写入情况。
+- 执行 `kline_ta` vs `kline_pm_clob_agg` 小 fold walk-forward ablation，并持久化评估结果。
+- 更新推荐执行顺序：新增第 23 个提交，并标记 CLOB aggregate persisted smoke + ablation 完成。
+
+### 验证结果
+
+- Materialize persisted smoke：返回 `status='ok'`、`dry_run=false`、`aggregate_row_count=15`、`written=15`。
+- Feature rebuild：返回 `feature_bars=1227`、`labels=1227`。
+- Feature table check：`feature_bars` 中 `BTC 5m` 共 `1263` 行；`pm_clob_agg_source_lag_ms` 非空 `3` 行；`pm_clob_agg_sample_count_5s` 非空 `0` 行；`pm_clob_agg_sample_count_60s` 非空 `0` 行。
+- 原因判断：当前 persisted snapshots 距离 bar cutoff 超出 60s 聚合窗口，窗口样本计数为空，但 source lag 可见。这说明接入路径可用，但当前样本密度不足以形成密集 5s / 60s 窗口特征。
+- Walk-forward ablation：`future_direction_1`、feature sets `kline_ta,kline_pm_clob_agg`、`train-size=80`、`test-size=10`、`step-size=300`、`gap-bars=1`。
+- Ablation result：两个 feature_set 状态均为 `ok`；`best_auc` 为 `kline_ta`，mean AUC `0.6316666666666667`。
+
+### 结论
+
+- `kline_pm_clob_agg` 候选 feature_set 已经能在真实 Docker 数据库上跑通。
+- 当前样本下 CLOB aggregate 特征没有证明优于 `kline_ta`。
+- 维持 `POLYKLINE_TRAIN_FEATURE_SET=all` 不变。
+- 维持 automated materialize 默认关闭。
+
+### 下一步
+
+若继续推进，应先提高 CLOB snapshot 与 aggregate 窗口的时间覆盖：启用更频繁的 CLOB snapshot collection 或调小聚合窗口设计前，先观察 `source_lag_ms` 分布与 5s / 15s / 60s sample count 覆盖率。覆盖率改善后，再对 `kline_pm_clob_agg` 跑完整 feature-set ablation。
 
