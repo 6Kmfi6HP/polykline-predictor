@@ -21,6 +21,9 @@ class _SettingsStub:
         materialize_interval_seconds: int = 86_400,
         materialize_prefetch_enabled: bool = False,
         materialize_prefetch_max_slots: int = 8,
+        cutoff_aligned_collect_enabled: bool = True,
+        cutoff_target_lag_seconds: int = 5,
+        cutoff_collect_tolerance_seconds: int = 2,
     ):
         self.db_path = db_path
         self.model_dir = model_dir
@@ -38,6 +41,9 @@ class _SettingsStub:
         self.clob_aggregate_materialize_snapshot_limit = 345
         self.clob_aggregate_materialize_prefetch_enabled = materialize_prefetch_enabled
         self.clob_aggregate_materialize_prefetch_max_slots = materialize_prefetch_max_slots
+        self.clob_cutoff_aligned_collect_enabled = cutoff_aligned_collect_enabled
+        self.clob_cutoff_target_lag_seconds = cutoff_target_lag_seconds
+        self.clob_cutoff_collect_tolerance_seconds = cutoff_collect_tolerance_seconds
         self.retention_enabled = False
         self.retention_apply = False
         self.retention_interval_seconds = 86_400
@@ -231,3 +237,19 @@ def test_data_worker_does_not_prefetch_clob_before_materialize_by_default(tmp_pa
     assert result['errors'] == []
     assert 'clob_aggregate_prefetch_snapshots_saved' not in step
     assert calls == []
+
+
+
+def test_cutoff_aligned_clob_helpers_wake_before_bar_close(tmp_path, monkeypatch):
+    settings = _use_tmp_settings(tmp_path, monkeypatch)
+
+    assert data_worker._next_sleep_seconds(settings, now=1140.0, default_sleep=60) == 55
+    assert data_worker._cutoff_aligned_clob_due(settings, now=1194.0) is True
+    assert data_worker._cutoff_aligned_clob_due(settings, now=1180.0) is False
+
+
+def test_cutoff_aligned_clob_helpers_can_be_disabled(tmp_path, monkeypatch):
+    settings = _use_tmp_settings(tmp_path, monkeypatch, cutoff_aligned_collect_enabled=False)
+
+    assert data_worker._next_sleep_seconds(settings, now=1140.0, default_sleep=60) == 60
+    assert data_worker._cutoff_aligned_clob_due(settings, now=1194.0) is False

@@ -74,6 +74,8 @@ def _ensure_runtime_columns(db_path: Path) -> None:
         cols = {row[1] for row in conn.execute('PRAGMA table_info(polymarket_orderbook_snapshots)').fetchall()}
         if 'horizon_minutes' not in cols:
             conn.execute('ALTER TABLE polymarket_orderbook_snapshots ADD COLUMN horizon_minutes INTEGER DEFAULT 5')
+        if 'book_hash' not in cols:
+            conn.execute('ALTER TABLE polymarket_orderbook_snapshots ADD COLUMN book_hash TEXT')
         conn.execute('''CREATE TABLE IF NOT EXISTS polymarket_clob_aggregates (
             id INTEGER PRIMARY KEY,
             asset TEXT NOT NULL,

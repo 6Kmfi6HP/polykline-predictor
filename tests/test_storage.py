@@ -40,6 +40,7 @@ def test_clob_aggregate_schema_migration_is_idempotent(tmp_path):
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
         cols = {r[1]: r for r in conn.execute('PRAGMA table_info(polymarket_clob_aggregates)').fetchall()}
+        orderbook_cols = {r[1]: r for r in conn.execute('PRAGMA table_info(polymarket_orderbook_snapshots)').fetchall()}
         conn.execute('''INSERT INTO polymarket_clob_aggregates (
             asset, interval, horizon_minutes, slot_ts, token_id, bar_open_time,
             feature_cutoff_ms, windows_json, features_json, non_null_feature_count,
@@ -64,4 +65,28 @@ def test_clob_aggregate_schema_migration_is_idempotent(tmp_path):
     assert 'idx_pm_clob_aggregates_asset_interval_cutoff' in indexes
     assert 'idx_pm_clob_aggregates_slot_token_cutoff' in indexes
     assert {'asset', 'interval', 'horizon_minutes', 'token_id', 'feature_cutoff_ms', 'features_json'} <= set(cols)
+    assert 'book_hash' in orderbook_cols
     assert duplicate_rejected
+
+
+
+def test_orderbook_snapshot_migration_adds_book_hash_to_legacy_table(tmp_path):
+    db = tmp_path / 'legacy_orderbook.db'
+    with sqlite3.connect(db) as conn:
+        conn.execute('''CREATE TABLE polymarket_orderbook_snapshots (
+            id INTEGER PRIMARY KEY,
+            asset TEXT NOT NULL,
+            slot_ts INTEGER,
+            token_id TEXT NOT NULL,
+            ts INTEGER NOT NULL
+        )''')
+        conn.commit()
+
+    init_db(db)
+    init_db(db)
+
+    with sqlite3.connect(db) as conn:
+        cols = {r[1]: r for r in conn.execute('PRAGMA table_info(polymarket_orderbook_snapshots)').fetchall()}
+
+    assert 'horizon_minutes' in cols
+    assert 'book_hash' in cols

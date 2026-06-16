@@ -93,6 +93,9 @@ class Settings:
     polymarket_enabled: bool = _bool_env('POLYKLINE_POLYMARKET_ENABLED', '1')
     polymarket_refresh_seconds: int = _int_env('POLYKLINE_POLYMARKET_REFRESH_SECONDS', '180')
     clob_refresh_seconds: int = _int_env('POLYKLINE_CLOB_REFRESH_SECONDS', '60')
+    clob_cutoff_aligned_collect_enabled: bool = _bool_env('POLYKLINE_CLOB_CUTOFF_ALIGNED_COLLECT_ENABLED', '1')
+    clob_cutoff_target_lag_seconds: int = _int_env('POLYKLINE_CLOB_CUTOFF_TARGET_LAG_SECONDS', '5')
+    clob_cutoff_collect_tolerance_seconds: int = _int_env('POLYKLINE_CLOB_CUTOFF_COLLECT_TOLERANCE_SECONDS', '2')
     polymarket_horizons: list[int] = field(default_factory=lambda: _csv_int_env('POLYKLINE_POLYMARKET_HORIZONS', '5,15'))
 
     # Training worker

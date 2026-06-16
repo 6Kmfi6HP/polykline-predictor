@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import time
 from typing import Any
 
@@ -40,7 +42,7 @@ class PolymarketClobCollector:
         bd1 = sum(x[1] for x in bids[:1]) if bids else None; ad1 = sum(x[1] for x in asks[:1]) if asks else None
         bd5 = sum(x[1] for x in bids[:5]) if bids else None; ad5 = sum(x[1] for x in asks[:5]) if asks else None
         denom = (bd5 or 0) + (ad5 or 0); imb = ((bd5 or 0) - (ad5 or 0)) / denom if denom else None
-        return {'asset': asset.upper(), 'horizon_minutes': int(horizon_minutes), 'slot_ts': slot_ts, 'token_id': token_id, 'ts': now, 'best_bid': best_bid, 'best_ask': best_ask, 'midpoint': midpoint, 'spread': spread, 'bid_depth_1': bd1, 'ask_depth_1': ad1, 'bid_depth_5': bd5, 'ask_depth_5': ad5, 'imbalance': imb}
+        return {'asset': asset.upper(), 'horizon_minutes': int(horizon_minutes), 'slot_ts': slot_ts, 'token_id': token_id, 'ts': now, 'best_bid': best_bid, 'best_ask': best_ask, 'midpoint': midpoint, 'spread': spread, 'bid_depth_1': bd1, 'ask_depth_1': ad1, 'bid_depth_5': bd5, 'ask_depth_5': ad5, 'imbalance': imb, 'book_hash': _book_hash(bids, asks)}
 
     def _book(self, token_id: str) -> dict[str, Any] | None:
         r = requests.get(f'{self.base_url}/book', params={'token_id': token_id}, timeout=self.timeout)
@@ -63,6 +65,16 @@ def _levels(values: list[Any]) -> list[tuple[float, float]]:
         else: continue
         if p is not None and s is not None: out.append((p, s))
     return out
+
+def _book_hash(bids: list[tuple[float, float]], asks: list[tuple[float, float]]) -> str | None:
+    if not bids and not asks:
+        return None
+    payload = {
+        'bids': [[round(price, 10), round(size, 10)] for price, size in bids],
+        'asks': [[round(price, 10), round(size, 10)] for price, size in asks],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
 
 def _float(v: Any) -> float | None:
     try: return float(v)

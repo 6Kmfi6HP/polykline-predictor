@@ -91,6 +91,49 @@ def _should_prefetch_clob_before_materialize(settings: Any, horizon: int | None)
     )
 
 
+def _cutoff_aligned_clob_due(settings: Any, now: float) -> bool:
+    if not bool(getattr(settings, 'clob_cutoff_aligned_collect_enabled', True)):
+        return False
+    tolerance = max(0, int(getattr(settings, 'clob_cutoff_collect_tolerance_seconds', 2)))
+    target_lag = max(0, int(getattr(settings, 'clob_cutoff_target_lag_seconds', 5)))
+    for interval in getattr(settings, 'intervals', []):
+        interval_seconds = _interval_seconds(interval)
+        if interval_seconds is None:
+            continue
+        next_close = _next_interval_close(now, interval_seconds)
+        seconds_to_close = next_close - now
+        if 0 < seconds_to_close <= target_lag + tolerance:
+            return True
+    return False
+
+
+def _next_sleep_seconds(settings: Any, *, now: float, default_sleep: int) -> int:
+    base = max(1, int(default_sleep))
+    if not bool(getattr(settings, 'clob_cutoff_aligned_collect_enabled', True)):
+        return base
+    target_lag = max(0, int(getattr(settings, 'clob_cutoff_target_lag_seconds', 5)))
+    candidates: list[int] = []
+    for interval in getattr(settings, 'intervals', []):
+        interval_seconds = _interval_seconds(interval)
+        if interval_seconds is None:
+            continue
+        target = _next_interval_close(now, interval_seconds) - target_lag
+        while target <= now + 0.5:
+            target += interval_seconds
+        candidates.append(max(1, int(target - now)))
+    return min([base, *candidates]) if candidates else base
+
+
+def _next_interval_close(now: float, interval_seconds: int) -> int:
+    current = int(now)
+    return ((current // interval_seconds) + 1) * interval_seconds
+
+
+def _interval_seconds(interval: str) -> int | None:
+    ms = INTERVAL_MS.get(interval)
+    return int(ms / 1000) if ms else None
+
+
 def _record_error(summary: dict[str, Any], source: str, asset: str, interval: str, exc: Exception) -> None:
     msg = f'{source}: {type(exc).__name__}: {exc}'
     summary.setdefault('errors', []).append(f'{asset}:{interval}:{msg}')
@@ -112,13 +155,18 @@ def loop() -> None:
     while True:
         now = time.time()
         collect_pm = settings.polymarket_enabled and (now - last_pm >= settings.polymarket_refresh_seconds)
-        collect_clob = settings.polymarket_enabled and (now - last_clob >= settings.clob_refresh_seconds)
+        aligned_clob_due = _cutoff_aligned_clob_due(settings, now)
+        collect_clob = settings.polymarket_enabled and (
+            now - last_clob >= settings.clob_refresh_seconds or aligned_clob_due
+        )
         summary = run_once(backfill=False, collect_polymarket=collect_pm, collect_clob=collect_clob)
+        summary['clob_cutoff_aligned_collect_due'] = aligned_clob_due
         if collect_pm:
             last_pm = now
         if collect_clob:
             last_clob = now
-        sleep_seconds = max(15, int(settings.data_refresh_seconds))
+        default_sleep = max(15, int(settings.data_refresh_seconds))
+        sleep_seconds = _next_sleep_seconds(settings, now=time.time(), default_sleep=default_sleep)
         record_worker_heartbeat(WORKER_NAME, status='ok' if not summary.get('errors') else 'partial', details={'next_sleep_seconds': sleep_seconds, **summary})
         time.sleep(sleep_seconds)
 

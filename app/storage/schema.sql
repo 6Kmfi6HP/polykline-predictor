@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS polymarket_orderbook_snapshots (
     bid_depth_5 REAL,
     ask_depth_5 REAL,
     imbalance REAL,
+    book_hash TEXT,
     created_at INTEGER DEFAULT (strftime('%s','now'))
 );
 CREATE INDEX IF NOT EXISTS idx_pm_orderbook_asset_ts ON polymarket_orderbook_snapshots(asset, ts);
