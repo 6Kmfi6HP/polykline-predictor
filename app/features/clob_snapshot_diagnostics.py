@@ -5,6 +5,7 @@ from typing import Any, Mapping
 from app.config import INTERVAL_MS
 from app.features.clob_aggregation import DEFAULT_WINDOWS_MS
 from app.features.clob_aggregation_preview import _recent_bars
+from app.features.clob_snapshot_recommendation import summarize_snapshot_cutoff_diagnostics
 from app.storage.db import fetch_all
 
 
@@ -23,7 +24,7 @@ def clob_snapshot_cutoff_offsets(
     windows = dict(windows_ms or DEFAULT_WINDOWS_MS)
     bars = _recent_bars(asset_key, interval, max(1, int(limit_bars)))
     if not bars:
-        return _base(asset_key, interval, horizon, windows, 'no_bars', [], 0)
+        return _with_summary(_base(asset_key, interval, horizon, windows, 'no_bars', [], 0))
 
     max_cutoff_ms = max(int(row['open_time']) + interval_ms for row in bars)
     snapshots = _recent_snapshots_for_diagnostics(
@@ -50,6 +51,11 @@ def clob_snapshot_cutoff_offsets(
         'window_coverage': _window_coverage(rows, windows),
         'latest_bar': _latest_bar(rows),
     })
+    return _with_summary(result)
+
+
+def _with_summary(result: dict[str, Any]) -> dict[str, Any]:
+    result.update(summarize_snapshot_cutoff_diagnostics(result))
     return result
 
 def _recent_snapshots_for_diagnostics(asset: str, horizon_minutes: int, max_ts: int, limit: int) -> list[dict[str, Any]]:
