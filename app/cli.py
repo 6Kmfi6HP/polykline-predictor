@@ -13,6 +13,7 @@ from app.features.build_feature_bar import build_and_store
 from app.features.clob_aggregate_features import clob_aggregate_feature_coverage
 from app.features.clob_aggregation_preview import preview_clob_aggregates
 from app.features.clob_aggregation_store import materialize_clob_aggregates
+from app.features.clob_snapshot_diagnostics import clob_snapshot_cutoff_offsets
 from app.inference.predictor import predict_latest
 from app.models.registry import clean_legacy_model_registry_versions, sync_model_registry_from_artifacts
 from app.services.realtime import refresh_and_predict
@@ -192,6 +193,13 @@ def main() -> None:
     x.add_argument('--asset', required=True)
     x.add_argument('--interval', default='5m')
 
+    x = sub.add_parser('clob-snapshot-cutoff-diagnostics')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+    x.add_argument('--horizon', type=int)
+    x.add_argument('--limit-bars', type=int, default=288)
+    x.add_argument('--snapshot-limit', type=int, default=10000)
+
     a = p.parse_args()
     if a.cmd == 'init-db':
         print(init_db())
@@ -343,6 +351,14 @@ def main() -> None:
         ))
     elif a.cmd == 'clob-aggregate-coverage':
         _print(clob_aggregate_feature_coverage(a.asset, a.interval))
+    elif a.cmd == 'clob-snapshot-cutoff-diagnostics':
+        _print(clob_snapshot_cutoff_offsets(
+            a.asset,
+            a.interval,
+            horizon_minutes=a.horizon,
+            limit_bars=a.limit_bars,
+            snapshot_limit=a.snapshot_limit,
+        ))
 
 
 if __name__ == '__main__':
