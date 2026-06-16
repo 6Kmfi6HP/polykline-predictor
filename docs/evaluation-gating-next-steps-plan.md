@@ -2786,3 +2786,72 @@ docker compose exec -T \
 - 继续观察 CLOB snapshot cutoff diagnostics；只有 5s / 15s visible coverage 明显改善且 summary 转为 `manual_apply_smoke_candidate`，才考虑显式人工 CLI apply smoke。
 - 在完整 ordered / walk-forward ablation 证明收益前，不修改 trainer 默认 feature_set，不把 `pm_clob_agg_` 合入 `all`。
 
+
+## 46. 2026-06-16 执行记录：CLOB snapshot cutoff diagnostics observation
+
+执行范围：按第 31 个提交后的后续项继续观察 CLOB snapshot cutoff diagnostics。该轮只执行只读诊断与边界验证；不修改 `polymarket_clob_aggregates` 写入路径，不启用 automated materialize apply，不执行 apply smoke，不 rebuild features，不进入 ablation，不修改 trainer 默认 feature_set，不把 `pm_clob_agg_` 加入 `FEATURE_SETS['all']`，不新增交易、下单、钱包、私钥或资金功能。
+
+### 执行前记录
+
+- 已读取根目录 `AGENTS.md`。
+- 已读取相关子目录 `AGENTS.md`：`app/collectors/AGENTS.md`、`app/features/AGENTS.md`、`app/services/AGENTS.md`、`app/storage/AGENTS.md`、`app/training/AGENTS.md`。
+- `git status --short` 执行前显示既有未提交项：`M AGENTS.md`、`.lsp/`、`.omo/`、`.opencode/`、以及多个子目录 `AGENTS.md` 未跟踪文件。本轮未暂存这些既有项。
+- `git log --oneline -10` 执行前最新提交为 `58f689a docs: record clob snapshot recommendation smoke`，其前序提交包含 `e842674 feat: summarize clob snapshot cutoff diagnostics`、`cbf098c docs: record clob snapshot cutoff diagnostics`、`d432aff feat: diagnose clob snapshot cutoff offsets`。
+- 已执行 `rg -n "clob-snapshot-cutoff-diagnostics|manual_apply_smoke_candidate|apply_smoke_recommended|FEATURE_SETS|pm_clob_agg|CLOB_AGGREGATE" app tests docs/evaluation-gating-next-steps-plan.md`，确认当前决策字段、CLI、测试与 feature-set 边界。
+
+### 观察命令
+
+本地只读诊断：
+
+```bash
+uv run --with pytest python -m app.cli clob-snapshot-cutoff-diagnostics \
+  --asset BTC \
+  --interval 5m \
+  --limit-bars 20 \
+  --snapshot-limit 1000
+```
+
+Docker 只读诊断：
+
+```bash
+docker compose exec -T api python -m app.cli clob-snapshot-cutoff-diagnostics \
+  --asset BTC \
+  --interval 5m \
+  --limit-bars 20 \
+  --snapshot-limit 1000
+```
+
+### 观察结果
+
+本地与 Docker 诊断结果一致：
+
+- `status='ok'`，`bar_count=20`，`snapshot_count=1000`，`matched_bar_count=20`。
+- 5s visible coverage：`visible_bar_count=0/20`，coverage `0.0`；`after_only_bar_count=0`；`before_outside_only_bar_count=20`；`closed_slot_bar_count=0`。
+- 15s visible coverage：`visible_bar_count=3/20`，coverage `0.15`；`after_only_bar_count=2`；`before_outside_only_bar_count=17`；`closed_slot_bar_count=0`。
+- 60s visible coverage：`visible_bar_count=12/20`，coverage `0.6`；`after_only_bar_count=7`；`before_outside_only_bar_count=8`；`closed_slot_bar_count=0`。
+- `nearest_before_cutoff_ms.mean=47400.0`。
+- `nearest_after_cutoff_ms.mean=55421.05263157895`。
+- `short_window_decision='insufficient_short_window_coverage'`。
+- `apply_smoke_recommended=false`。
+- `recommendation='Do not run apply; continue read-only diagnostics and inspect CLOB snapshot cadence/cutoff timing before any materialization.'`
+- `dry_run=true`，`writes=false`。
+
+### 验证
+
+- Docker targeted tests：`docker compose exec -T api python -m pytest -q tests/test_clob_snapshot_diagnostics.py tests/test_clob_aggregate_features.py`：通过，`[100%]`。
+- Docker feature-set boundary：`kline_pm_clob_agg` 仍存在于 `FEATURE_SETS`；`FEATURE_SETS['all']` 仍不包含任何 `pm_clob_agg_` 列。
+
+### 结论
+
+- 当前 5s / 15s visible coverage 未明显改善，仍低于进入人工 apply smoke 的门槛。
+- 当前 summary 未转为 `manual_apply_smoke_candidate`，而是保持 `insufficient_short_window_coverage`。
+- 本轮不执行显式人工 apply smoke。
+- 本轮不 rebuild features，不做 ordered / walk-forward ablation。
+- trainer 默认 feature_set 未修改。
+- `pm_clob_agg_` 未合入 `FEATURE_SETS['all']`。
+
+### 后续项
+
+- 继续只读观察 CLOB snapshot cutoff / cadence diagnostics。
+- 只有 5s / 15s visible coverage 明显改善，并且 `short_window_decision` 变为 `manual_apply_smoke_candidate` / `apply_smoke_recommended=true`，才考虑显式人工 apply smoke。
+- 在完整 ordered / walk-forward ablation 证明收益前，不修改 trainer 默认 feature_set，不把 `pm_clob_agg_` 合入 `FEATURE_SETS['all']`。
