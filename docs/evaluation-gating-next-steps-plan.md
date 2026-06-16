@@ -780,6 +780,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ 执行 `kline_ta` vs `kline_pm_clob_agg` 小 fold walk-forward ablation。
 5. ✅ 记录结论：当前样本下 `kline_pm_clob_agg` 未优于 `kline_ta`，不应修改默认 trainer feature_set。
 
+
+### 第 24 个提交：CLOB aggregate coverage report（✅ 已完成，2026-06-16）
+
+1. ✅ 新增只读 CLOB aggregate feature coverage summary。
+2. ✅ 报告 `source_lag_ms` 覆盖率与 min / mean / max。
+3. ✅ 报告 5s / 15s / 60s sample_count 非空率与正样本率。
+4. ✅ 新增 `clob-aggregate-coverage` CLI。
+5. ✅ 增加单元测试，后续可用该报告决定是否继续完整 ablation。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -2301,4 +2310,33 @@ P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：�
 ### 下一步
 
 若继续推进，应先提高 CLOB snapshot 与 aggregate 窗口的时间覆盖：启用更频繁的 CLOB snapshot collection 或调小聚合窗口设计前，先观察 `source_lag_ms` 分布与 5s / 15s / 60s sample count 覆盖率。覆盖率改善后，再对 `kline_pm_clob_agg` 跑完整 feature-set ablation。
+
+## 39. 2026-06-16 执行记录：CLOB aggregate coverage report
+
+执行范围：新增只读 CLOB aggregate 覆盖率报告，用于量化 persisted aggregate 特征在 `feature_bars` 中的可用程度。该步骤不改变训练默认路径，不修改数据采集策略。
+
+### 完成内容
+
+- 更新 `app/features/clob_aggregate_features.py`：
+  - 新增 `clob_aggregate_feature_coverage(asset, interval)`。
+  - 输出总 feature rows、`source_lag_ms` 非空覆盖率与 min / mean / max。
+  - 输出 5s / 15s / 60s sample_count 非空率与正样本率。
+- 更新 `app/cli.py`：
+  - 新增 `python -m app.cli clob-aggregate-coverage --asset BTC --interval 5m`。
+- 更新 `tests/test_clob_aggregate_features.py`：
+  - 新增 coverage report 单元测试。
+- 更新推荐执行顺序：新增第 24 个提交，并标记 CLOB aggregate coverage report 完成。
+
+### 验证结果
+
+- TDD 失败确认：新增测试初次失败，原因是 `clob_aggregate_feature_coverage` 尚不存在。
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_clob_aggregate_features.py`：通过，`5 passed`。
+- 本地相关测试：`uv run --with pytest python -m pytest -q tests/test_clob_aggregate_features.py tests/test_clob_aggregate_maintenance.py`：通过，`10 passed`。
+- 本地 compile：`uv run --with pytest python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest python -m pytest -q`：通过，`94 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+
+### 下一步
+
+在 Docker 内重建 API 镜像并执行 `clob-aggregate-coverage` CLI smoke；若 coverage 报告显示 5s / 15s / 60s sample_count 覆盖率仍接近 0，应优先调整 CLOB snapshot 采样频率或 materialize 时机，而不是将 `kline_pm_clob_agg` 推入默认 trainer feature_set。
 

@@ -10,6 +10,7 @@ from app.collectors.futures_sentiment import BinanceFuturesSentimentCollector
 from app.collectors.polymarket_clob import PolymarketClobCollector
 from app.collectors.polymarket_gamma import PolymarketGammaCollector
 from app.features.build_feature_bar import build_and_store
+from app.features.clob_aggregate_features import clob_aggregate_feature_coverage
 from app.features.clob_aggregation_preview import preview_clob_aggregates
 from app.features.clob_aggregation_store import materialize_clob_aggregates
 from app.inference.predictor import predict_latest
@@ -187,6 +188,10 @@ def main() -> None:
     x.add_argument('--snapshot-limit', type=int, default=10000)
     x.add_argument('--apply', action='store_true', help='write aggregate rows; default is dry-run')
 
+    x = sub.add_parser('clob-aggregate-coverage')
+    x.add_argument('--asset', required=True)
+    x.add_argument('--interval', default='5m')
+
     a = p.parse_args()
     if a.cmd == 'init-db':
         print(init_db())
@@ -336,6 +341,8 @@ def main() -> None:
             snapshot_limit=a.snapshot_limit,
             apply=a.apply,
         ))
+    elif a.cmd == 'clob-aggregate-coverage':
+        _print(clob_aggregate_feature_coverage(a.asset, a.interval))
 
 
 if __name__ == '__main__':

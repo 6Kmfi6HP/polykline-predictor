@@ -129,3 +129,57 @@ def _number_or_none(value: Any) -> float | int | None:
     if not math.isfinite(out):
         return None
     return int(out) if out.is_integer() else out
+
+
+def clob_aggregate_feature_coverage(asset: str, interval: str = '5m') -> dict[str, Any]:
+    asset_key = asset.upper()
+    row = fetch_all(
+        """SELECT COUNT(*) AS rows,
+                  SUM(CASE WHEN pm_clob_agg_source_lag_ms IS NOT NULL THEN 1 ELSE 0 END) AS lag_non_null,
+                  MIN(pm_clob_agg_source_lag_ms) AS lag_min,
+                  AVG(pm_clob_agg_source_lag_ms) AS lag_mean,
+                  MAX(pm_clob_agg_source_lag_ms) AS lag_max
+           FROM feature_bars
+           WHERE asset=? AND interval=?""",
+        (asset_key, interval),
+    )[0]
+    total = int(row.get('rows') or 0)
+    return {
+        'asset': asset_key,
+        'interval': interval,
+        'rows': total,
+        'source_lag_ms': {
+            'non_null': int(row.get('lag_non_null') or 0),
+            'coverage': _ratio(row.get('lag_non_null'), total),
+            'min': _number_or_none(row.get('lag_min')),
+            'mean': _number_or_none(row.get('lag_mean')),
+            'max': _number_or_none(row.get('lag_max')),
+        },
+        'windows': {label: _window_coverage(asset_key, interval, label, total) for label in CLOB_AGG_WINDOW_LABELS},
+    }
+
+
+def _window_coverage(asset: str, interval: str, label: str, total: int) -> dict[str, Any]:
+    column = f'pm_clob_agg_sample_count_{label}'
+    if column not in CLOB_AGG_FEATURE_COLUMNS:
+        return {'sample_count_non_null': 0, 'sample_count_positive': 0, 'sample_count_coverage': 0.0, 'positive_coverage': 0.0}
+    rows = fetch_all(
+        f"""SELECT SUM(CASE WHEN {column} IS NOT NULL THEN 1 ELSE 0 END) AS non_null,
+                   SUM(CASE WHEN {column} > 0 THEN 1 ELSE 0 END) AS positive
+            FROM feature_bars
+            WHERE asset=? AND interval=?""",
+        (asset, interval),
+    )
+    row = rows[0] if rows else {}
+    non_null = int(row.get('non_null') or 0)
+    positive = int(row.get('positive') or 0)
+    return {
+        'sample_count_non_null': non_null,
+        'sample_count_positive': positive,
+        'sample_count_coverage': _ratio(non_null, total),
+        'positive_coverage': _ratio(positive, total),
+    }
+
+
+def _ratio(value: Any, total: int) -> float:
+    return (int(value or 0) / total) if total else 0.0

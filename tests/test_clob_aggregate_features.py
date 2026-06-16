@@ -6,7 +6,7 @@ import pytest
 import app.storage.db as storage_db
 import app.storage.migrations as migrations
 from app.features import build_feature_bar
-from app.features.clob_aggregate_features import CLOB_AGG_FEATURE_COLUMNS, load_clob_aggregate_features
+from app.features.clob_aggregate_features import CLOB_AGG_FEATURE_COLUMNS, clob_aggregate_feature_coverage, load_clob_aggregate_features
 from app.storage.db import fetch_one, insert_many
 from app.storage.migrations import init_db
 from app.training.build_dataset import FEATURE_SETS
@@ -123,3 +123,38 @@ def test_migration_adds_clob_aggregate_feature_columns_to_legacy_feature_bars(tm
         cols = {r[1] for r in conn.execute('PRAGMA table_info(feature_bars)').fetchall()}
 
     assert set(CLOB_AGG_FEATURE_COLUMNS) <= cols
+
+
+def test_clob_aggregate_feature_coverage_reports_lag_and_window_density(tmp_path, monkeypatch):
+    _use_tmp_db(tmp_path, monkeypatch)
+    insert_many('feature_bars', [
+        {
+            'asset': 'BTC',
+            'interval': '5m',
+            'bar_open_time': BASE_MS,
+            'pm_clob_agg_source_lag_ms': 1000,
+            'pm_clob_agg_sample_count_5s': 2,
+            'pm_clob_agg_sample_count_15s': 3,
+            'pm_clob_agg_sample_count_60s': 4,
+        },
+        {
+            'asset': 'BTC',
+            'interval': '5m',
+            'bar_open_time': BASE_MS + INTERVAL_MS,
+            'pm_clob_agg_source_lag_ms': 61000,
+            'pm_clob_agg_sample_count_5s': None,
+            'pm_clob_agg_sample_count_15s': 0,
+            'pm_clob_agg_sample_count_60s': None,
+        },
+    ])
+
+    result = clob_aggregate_feature_coverage('btc', '5m')
+
+    assert result['rows'] == 2
+    assert result['source_lag_ms']['non_null'] == 2
+    assert result['source_lag_ms']['mean'] == 31000.0
+    assert result['windows']['5s']['sample_count_non_null'] == 1
+    assert result['windows']['5s']['sample_count_positive'] == 1
+    assert result['windows']['15s']['sample_count_non_null'] == 2
+    assert result['windows']['15s']['sample_count_positive'] == 1
+    assert result['windows']['60s']['sample_count_coverage'] == 0.5
