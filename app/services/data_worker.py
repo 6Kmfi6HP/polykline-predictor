@@ -10,7 +10,7 @@ from app.collectors.polymarket_clob import PolymarketClobCollector
 from app.collectors.polymarket_gamma import PolymarketGammaCollector
 from app.config import INTERVAL_MS, get_settings
 from app.features.build_feature_bar import build_and_store
-from app.services.maintenance import maybe_run_retention_cleanup
+from app.services.maintenance import maybe_run_clob_aggregate_materialize, maybe_run_retention_cleanup
 from app.services.status import record_quality_event, record_worker_heartbeat
 from app.storage.migrations import init_db
 
@@ -54,6 +54,7 @@ def run_once(backfill: bool = False, collect_polymarket: bool = True, collect_cl
                         step['clob_snapshots_saved'] = clob_collector.collect_for_asset(asset, max_slots=8, horizon_minutes=horizon)
                     except Exception as exc:
                         _record_error(summary, 'polymarket_clob', asset, interval, exc)
+            step['clob_aggregate_materialize'] = maybe_run_clob_aggregate_materialize(asset, interval)
             try:
                 step['features_labels'] = build_and_store(asset, interval)
             except Exception as exc:

@@ -753,6 +753,15 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ 新增 `kline_pm_clob_agg` 候选 feature_set，并纳入默认 ablation 候选列表。
 5. ✅ 保持 `all` feature_set 不包含 CLOB aggregates，避免未经 ablation 验证的特征进入默认训练路径。
 
+
+### 第 21 个提交：CLOB aggregate materialize maintenance 调度（✅ 已完成，2026-06-16）
+
+1. ✅ 新增默认关闭的 CLOB aggregate materialize maintenance 配置。
+2. ✅ `data-worker` 每个 asset / interval 可选执行 materialize 调度摘要。
+3. ✅ 调度使用 per asset / interval job lock 和 last-run marker，避免并发或短间隔重复执行。
+4. ✅ 自动维护默认 dry-run；只有同时启用 apply 配置才写入 aggregate rows。
+5. ✅ materialize 异常记录为 data quality event，不影响常规采集、特征构建、训练或预测。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -2156,4 +2165,50 @@ P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：�
 ### 下一步
 
 继续保守推进：新增默认关闭的 CLOB aggregate materialize maintenance 调度，让 data-worker 可选地按间隔执行 dry-run/apply materialize；默认关闭，失败只记录 quality event，不影响常规数据采集、训练或预测。
+## 36. 2026-06-16 执行记录：CLOB aggregate materialize maintenance 调度
+
+执行范围：完成 CLOB aggregate 的第五阶段保守调度。新增默认关闭的 data-worker materialize maintenance step，使已存在的 `clob-aggregate-materialize` 能按 asset / interval 周期运行；默认 dry-run，不改变常规数据采集、训练或预测路径。
+
+### 完成内容
+
+- 更新 `app/config.py` 和 `.env.example`：
+  - 新增 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_ENABLED=0`。
+  - 新增 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_APPLY=0`。
+  - 新增 interval、lock TTL、limit bars、snapshot limit 配置。
+- 更新 `app/services/maintenance.py`：
+  - 新增 `maybe_run_clob_aggregate_materialize(asset, interval)`。
+  - 新增 per asset / interval lock name 与 last-run marker。
+  - 复用 `job_locks` 避免并发 materialize 和短间隔重复执行。
+  - 默认 dry-run；只有 apply 配置为 true 时才写入 aggregate rows。
+  - 异常时记录 `source='clob_aggregate_materialize'` 的 data quality event，并返回 error summary。
+- 更新 `app/services/data_worker.py`：
+  - 每个 asset / interval 在 `build_and_store()` 前执行 CLOB aggregate materialize maintenance summary。
+  - maintenance 结果写入该 interval 的 step summary。
+  - 默认 disabled/skipped，不改变现有采集行为。
+- 新增 `tests/test_clob_aggregate_maintenance.py`：
+  - 覆盖默认关闭。
+  - 覆盖 dry-run 执行与 last-run marker。
+  - 覆盖 interval skip。
+  - 覆盖异常记录。
+  - 覆盖 data-worker summary integration。
+- 更新推荐执行顺序：新增第 21 个提交，并标记 CLOB aggregate materialize maintenance 调度完成。
+
+### 验证结果
+
+- TDD 失败确认：`uv run --with pytest python -m pytest -q tests/test_clob_aggregate_maintenance.py` 初次失败，5 个测试失败，原因是 maintenance 调度函数和 data-worker 接入点尚不存在。
+- 本地窄测试：`uv run --with pytest python -m pytest -q tests/test_clob_aggregate_maintenance.py`：通过，`5 passed`。
+- 本地相关测试：`uv run --with pytest python -m pytest -q tests/test_clob_aggregate_maintenance.py tests/test_retention_maintenance.py tests/test_clob_aggregate_features.py tests/test_clob_aggregation_store.py`：通过，`20 passed`。
+- 本地 compile：`uv run --with pytest python -m compileall app scripts tests`：通过。
+- 本地全量测试：`uv run --with pytest python -m pytest -q`：通过，`93 passed`。
+- `uv run` 生成的未跟踪 `uv.lock` 已删除。
+
+### 遗留风险
+
+- maintenance 默认关闭；需要显式开启 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_ENABLED=1` 才会运行。
+- 自动写入仍需额外开启 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_APPLY=1`。
+- `kline_pm_clob_agg` 仍只是 ablation 候选；没有修改 trainer 默认 feature_set。
+
+### 下一步
+
+继续保守推进：在 Docker 内重建受影响服务并执行 migrations / targeted tests / CLI smoke，确认新 feature_bars columns、data-worker disabled summary 和 `/api/system/status` 不受影响；随后可执行一轮 dry-run data-worker smoke，不开启 apply。
 
