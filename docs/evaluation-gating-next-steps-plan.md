@@ -824,6 +824,24 @@ POLYKLINE_ABLATION_FEATURE_SETS=kline_ta,kline_pm_prob,kline_pm_orderbook,kline_
 4. ✅ 默认行为不变：prefetch 默认关闭，automated materialize 与 apply 仍默认关闭。
 5. ✅ 测试覆盖 prefetch 先于 materialize 执行，以及默认关闭时不补采样。
 
+
+### 第 29 个提交：CLOB prefetch dry-run freshness smoke（✅ 已完成，2026-06-16）
+
+1. ✅ 在 Docker 内临时启用 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_ENABLED=1` 与 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_ENABLED=1`。
+2. ✅ 保持 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_APPLY=0`，只执行 dry-run，不持久化 aggregate rows。
+3. ✅ 限制 `POLYKLINE_ASSETS=BTC`、`POLYKLINE_INTERVALS=5m`、`limit_bars=3`、`snapshot_limit=500`，避免扩大运行范围。
+4. ✅ 确认 data-worker summary 中出现 `clob_aggregate_prefetch_snapshots_saved=8`，materialize `dry_run=true`、`written=0`。
+5. ✅ dry-run rows 显示 60s 窗口有样本，但 5s / 15s 仍为空；不执行 apply，不进入 ablation，不调整 trainer 默认 feature_set。
+
+
+### 第 30 个提交：CLOB snapshot cutoff offset diagnostics（⬜ 下一步）
+
+1. ⬜ 新增只读诊断，统计 recent CLOB snapshots 相对 bar cutoff 的 offset / lag 分布。
+2. ⬜ 区分 5s / 15s / 60s 窗口为什么为空：无 snapshot、snapshot 晚于 cutoff、slot 不可见、还是 cutoff 前但窗口外。
+3. ⬜ 提供 CLI smoke，用于在 apply 前判断是否值得扩大 prefetch 或调整 refresh cadence。
+4. ⬜ 单元测试覆盖 cutoff 前后边界，不改变 aggregate materialize 写入行为。
+5. ⬜ 只有诊断显示短窗口可改善时，才重新考虑 explicit CLI apply smoke。
+
 ## 6. 验收命令
 
 每个阶段执行前后都应运行：
@@ -2530,4 +2548,66 @@ P2-B / G3 已完成。下一步建议转入 CLOB aggregation 纯函数实现：�
 
 - 可在维护窗口显式启用 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_ENABLED=1` 与 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_ENABLED=1`，保持 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_APPLY=0` 先观察 dry-run summary。
 - 如果 dry-run summary 显示 source lag 与 5s / 15s / 60s window sample_count 改善，再显式执行 CLI apply smoke、rebuild features、coverage report 与完整 ablation。
+
+## 43. 2026-06-16 执行记录：CLOB prefetch dry-run freshness smoke
+
+执行范围：按第 42 条后续事项进行 Docker 运行时 dry-run smoke。该轮只用临时环境变量覆盖 data-worker 单次执行，不修改 `.env`，不持久化 aggregate rows，不执行 apply，不修改 trainer 默认 feature_set，不新增交易、下单、钱包、私钥或资金相关功能。
+
+### 执行前状态
+
+- `docker compose config -q`：通过。
+- `docker compose ps`：`api`、`data-worker`、`predictor`、`trainer` 均 healthy。
+- `/api/health`：返回 `{"ok":true}`。
+- dry-run 前 coverage：`rows=1283`，`latest_bar_open_time=1781574900000`，`latest_source_lag_bar_open_time=1781572500000`，`source_lag_latest_age_bars=8`。
+- dry-run 前 coverage：`source_lag_ms.non_null=6`，coverage `0.004676539360872954`；5s / 15s positive sample count 均为 `0`；60s positive sample count 为 `2`。
+
+### 执行命令
+
+Docker 内临时覆盖环境变量，仅运行 BTC 5m 单次 data-worker：
+
+```bash
+docker compose exec -T \
+  -e POLYKLINE_ASSETS=BTC \
+  -e POLYKLINE_INTERVALS=5m \
+  -e POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_ENABLED=1 \
+  -e POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_ENABLED=1 \
+  -e POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_PREFETCH_MAX_SLOTS=8 \
+  -e POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_APPLY=0 \
+  -e POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_INTERVAL_SECONDS=0 \
+  -e POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_LIMIT_BARS=3 \
+  -e POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_SNAPSHOT_LIMIT=500 \
+  data-worker python -m app.cli worker data --once --no-polymarket
+```
+
+### dry-run 结果
+
+- data-worker `errors=[]`。
+- `klines_saved=240`，`futures_saved=1`。
+- `clob_aggregate_prefetch_snapshots_saved=8`，说明第 28 个提交新增的 pre-materialize prefetch 路径在 Docker 运行时可用。
+- `clob_aggregate_materialize.status=ok`。
+- `apply=false`，`dry_run=true`，`writes=false`，`written=0`。
+- `bar_count=3`，`snapshot_count=500`，`aggregate_row_count=15`。
+- `features_labels.feature_bars=1248`，`labels=1248`。
+- dry-run rows 显示：最近一组 cutoff 可形成 60s window sample_count，但 5s / 15s window sample_count 仍为 `null`。
+- dry-run rows 的示例 source lag：约 `50000` / `51000` ms 时 60s 有样本；约 `82000`、`272000`、`273000` ms 时仅 source lag 有值、窗口样本为空。
+
+### 执行后验证
+
+- 执行后 coverage：`rows=1284`，`latest_bar_open_time=1781575200000`，`latest_source_lag_bar_open_time=1781572500000`，`source_lag_latest_age_bars=9`。
+- 执行后 coverage：`source_lag_ms.non_null=6`，coverage `0.004672897196261682`；5s positive sample count `0`，15s positive sample count `0`，60s positive sample count `2`。
+- `/api/workers/health`：返回 `ok=true`，`data-worker`、`trainer`、`predictor` 均 healthy。
+- `/api/predictions/latest?asset=BTC&interval=5m`：返回最新 BTC 5m prediction，`data_status=ok`，`refresh_error=null`。
+
+### 结论
+
+- prefetch dry-run 路径有效：单次执行确实补采 8 条 CLOB snapshots，并在 materialize 前执行。
+- 因为 `POLYKLINE_CLOB_AGGREGATE_MATERIALIZE_APPLY=0`，aggregate rows 未持久化；coverage 没有改善是预期结果。
+- dry-run materialize 仍未改善 5s / 15s 窗口：最新可用样本主要落在 60s 窗口，短窗口为空。
+- 不应执行 apply smoke，不应 rebuild features 后 ablation，不应修改 trainer 默认 feature_set。
+
+### 下一步
+
+- 先实现只读 CLOB snapshot cutoff offset diagnostics，用真实 snapshot 时间分布解释 5s / 15s 为空的原因。
+- 诊断应区分 snapshot 距 cutoff 太远、snapshot 晚于 cutoff、slot 不可见、窗口内无样本等情况。
+- 只有诊断显示短窗口可以通过 cadence / cutoff 补采样改善时，才进入下一轮 explicit CLI apply smoke。
 
